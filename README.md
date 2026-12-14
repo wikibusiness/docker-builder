@@ -21,6 +21,8 @@ docker run --rm -d --name imgbuild-registry -p 127.0.0.1:5000:5000 registry:3
 docker stop imgbuild-registry
 ```
 
+To skip unpacking a Git archive, pipe `git archive --format=tar HEAD` into the build with `--context -` and a Dockerfile path relative to the archive root. The builder keeps the uncompressed context in memory and applies a `022` umask to regular files and directories. Use a directory for large contexts or generated files that aren't in the archive.
+
 Use a separate `--work` directory per concurrent invocation. Only build Dockerfiles you trust.
 
 ## Live staging pulls

@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -13,10 +12,10 @@ pub struct Layer {
     pub size: u64,
 }
 
-pub struct Hashing<W> {
-    pub inner: W,
-    pub h: Sha256,
-    pub n: u64,
+struct Hashing<W> {
+    inner: W,
+    h: Sha256,
+    n: u64,
 }
 
 impl<W: Write> Write for Hashing<W> {
@@ -48,43 +47,148 @@ impl Source<'_> {
     }
 }
 
-pub fn build(s: &Source, out_dir: &Path) -> Result<Layer> {
+/// The zstd stream of a layer, and optionally the same tar uncompressed (see `plain_of`).
+pub(crate) struct Tee {
+    enc: zstd::Encoder<'static, Hashing<BufWriter<File>>>,
+    plain: Option<BufWriter<File>>,
+}
+
+impl Write for Tee {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.enc.write(b)?;
+        if let Some(p) = &mut self.plain {
+            p.write_all(&b[..n])?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.enc.flush()
+    }
+}
+
+/// Hands `inner` 1 MB writes (the tar writer makes 8 KB ones) and hashes them on another thread, so the
+/// uncompressed digest (the diff id) costs no time next to compression.
+pub(crate) struct ParHash<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    hasher: std::thread::JoinHandle<Sha256>,
+}
+
+impl<W: Write> ParHash<W> {
+    fn new(inner: W) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let hasher = std::thread::spawn(move || {
+            let mut h = Sha256::new();
+            for c in rx {
+                h.update(&c);
+            }
+            h
+        });
+        ParHash { inner, buf: Vec::with_capacity(1 << 20), tx, hasher }
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.inner.write_all(&self.buf)?;
+        let c = std::mem::replace(&mut self.buf, Vec::with_capacity(1 << 20));
+        self.tx.send(c).map_err(|_| io::Error::other("hash thread gone"))
+    }
+
+    /// The digest of everything written, and `inner`.
+    fn finish(mut self) -> Result<(String, W)> {
+        self.send()?;
+        drop(self.tx);
+        let h = self.hasher.join().map_err(|_| anyhow::anyhow!("hash thread panicked"))?;
+        Ok((hex::encode(h.finalize()), self.inner))
+    }
+}
+
+impl<W: Write> Write for ParHash<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(b);
+        if self.buf.len() >= 1 << 20 {
+            self.send()?;
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) type LayerTar = tar::Builder<ParHash<Tee>>;
+
+/// A layer's uncompressed tar, kept next to it when a later step reads the layer (a builder stage's RUN, read
+/// by `COPY --from`): extract and the next incremental run then skip decompressing it.
+pub(crate) fn plain_of(layer: &Path) -> PathBuf {
+    layer.with_extension("tar")
+}
+
+/// A zstd layer being written to a temporary file in `out_dir`; `finish_layer` names it by its digest.
+pub(crate) fn start_layer(out_dir: &Path) -> Result<(PathBuf, LayerTar)> {
+    start_layer_as(out_dir, false)
+}
+
+pub(crate) fn start_layer_as(out_dir: &Path, plain: bool) -> Result<(PathBuf, LayerTar)> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(out_dir)?;
-    let tmp = out_dir.join(format!(".tmp-{}-{:?}", crate::exec::uniq(), std::thread::current().id()));
+    let tmp = out_dir.join(format!(".tmp-{}-{}", crate::exec::uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let file = Hashing { inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), h: Sha256::new(), n: 0 };
     let mut enc = zstd::Encoder::new(file, 3)?;
     enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
-    let tar_w = Hashing { inner: enc, h: Sha256::new(), n: 0 };
-    let mut b = tar::Builder::new(tar_w);
-    b.mode(tar::HeaderMode::Deterministic);
+    let plain = match plain && std::env::var("IMGBUILD_NO_PLAIN").map_or(true, |v| v.is_empty() || v == "0") {
+        true => Some(BufWriter::with_capacity(1 << 20, File::create(plain_of(&tmp))?)),
+        false => None,
+    };
+    Ok((tmp, tar::Builder::new(ParHash::new(Tee { enc, plain }))))
+}
 
-    let dest = s.dest.trim_matches('/');
-    let mut seen = BTreeSet::new();
-    let comps: Vec<&str> = dest.split('/').collect();
-    let meta = fs::symlink_metadata(s.src).with_context(|| format!("stat {}", s.src.display()))?;
-    let parents = comps.len() - 1;
-    for i in 1..=parents {
-        let d = comps[..i].join("/");
-        if seen.insert(d.clone()) {
-            dir_entry(&mut b, &d, 0, 0, 0o755, s.epoch)?;
-        }
-    }
-    if meta.is_dir() {
-        dir_entry(&mut b, dest, s.uid, s.gid, 0o755, s.epoch)?;
-        walk(&mut b, s.src, dest, s)?;
-    } else {
-        file_entry(&mut b, s.src, dest, &meta, s)?;
-    }
-    let tar_w = b.into_inner()?;
-    let diff_id = hex::encode(tar_w.h.clone().finalize());
-    let mut file = tar_w.inner.finish()?;
+pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<Layer> {
+    let (diff_id, Tee { enc, plain }) = b.into_inner()?.finish()?;
+    let mut file = enc.finish()?;
     file.flush()?;
     let digest = hex::encode(file.h.clone().finalize());
     let size = file.n;
     drop(file);
     let path = out_dir.join(&digest);
+    if let Some(mut p) = plain {
+        p.flush()?;
+        drop(p);
+        // ponytail: a big layer (crawler's 2.7 GB browser) is not kept twice on disk; reading it decompresses
+        // instead (~1.5 GB/s).
+        if fs::metadata(plain_of(&tmp))?.len() > 512 << 20 {
+            fs::remove_file(plain_of(&tmp))?;
+        } else {
+            fs::rename(plain_of(&tmp), plain_of(&path))?;
+        }
+    }
     fs::rename(&tmp, &path)?;
     Ok(Layer { path, digest: format!("sha256:{digest}"), diff_id: format!("sha256:{diff_id}"), size })
+}
+
+pub fn build(s: &Source, out_dir: &Path) -> Result<Layer> {
+    let (tmp, mut b) = start_layer(out_dir)?;
+    b.mode(tar::HeaderMode::Deterministic);
+
+    let dest = s.dest.trim_matches('/');
+    let comps: Vec<&str> = dest.split('/').collect();
+    let meta = fs::symlink_metadata(s.src).with_context(|| format!("stat {}", s.src.display()))?;
+    for i in 1..comps.len() {
+        dir_entry(&mut b, &comps[..i].join("/"), 0, 0, 0o755, s.epoch)?;
+    }
+    if meta.is_dir() {
+        dir_entry(&mut b, dest, s.uid, s.gid, 0o755, s.epoch)?;
+        walk(s.src, dest, s, &mut |p, name, m| {
+            if m.is_dir() { dir_entry(&mut b, name, s.uid, s.gid, 0o755, s.epoch) }
+            else { file_entry(&mut b, p, name, m, s) }
+        })?;
+    } else {
+        file_entry(&mut b, s.src, dest, &meta, s)?;
+    }
+    finish_layer(b, tmp, out_dir)
 }
 
 fn header(kind: tar::EntryType, uid: u64, gid: u64, mode: u32, epoch: u64, size: u64) -> tar::Header {
@@ -116,34 +220,15 @@ fn file_entry<W: Write>(b: &mut tar::Builder<W>, src: &Path, dest: &str, m: &fs:
     Ok(())
 }
 
-fn walk<W: Write>(b: &mut tar::Builder<W>, dir: &Path, dest: &str, s: &Source) -> Result<()> {
-    let mut names: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+fn walk(dir: &Path, dest: &str, s: &Source, visit: &mut impl FnMut(&Path, &str, &fs::Metadata) -> Result<()>) -> Result<()> {
+    let mut names: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
     names.sort_by_key(|e| e.file_name());
     for e in names.into_iter().filter(|e| !s.excluded(&e.file_name())) {
         let p = e.path();
         let d = format!("{dest}/{}", e.file_name().to_string_lossy());
         let m = fs::symlink_metadata(&p)?;
-        if m.is_dir() {
-            dir_entry(b, &d, s.uid, s.gid, 0o755, s.epoch)?;
-            walk(b, &p, &d, s)?;
-        } else {
-            file_entry(b, &p, &d, &m, s)?;
-        }
-    }
-    Ok(())
-}
-
-fn collect(dir: &Path, rel: &str, s: &Source, out: &mut Vec<(PathBuf, String)>) -> Result<()> {
-    let mut names: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
-    names.sort_by_key(|e| e.file_name());
-    for e in names.into_iter().filter(|e| !s.excluded(&e.file_name())) {
-        let p = e.path();
-        let r = format!("{rel}/{}", e.file_name().to_string_lossy());
-        if fs::symlink_metadata(&p)?.is_dir() {
-            collect(&p, &r, s, out)?;
-        } else {
-            out.push((p, r));
-        }
+        visit(&p, &d, &m)?;
+        if m.is_dir() { walk(&p, &d, s, visit)?; }
     }
     Ok(())
 }
@@ -178,7 +263,10 @@ pub fn cache_key(s: &Source) -> Result<String> {
     }
     let mut files = vec![];
     if fs::symlink_metadata(s.src)?.is_dir() {
-        collect(s.src, "", s, &mut files)?;
+        walk(s.src, "", s, &mut |p, name, m| {
+            if !m.is_dir() { files.push((p.to_owned(), name.to_owned())); }
+            Ok(())
+        })?;
     } else {
         files.push((s.src.to_path_buf(), String::new()));
     }

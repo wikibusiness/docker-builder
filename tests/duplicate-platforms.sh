@@ -29,3 +29,8 @@ cmp "$root/context/payload" "$root/export/payload"
 index "$manifest-split"
 build --platforms linux/arm64,linux/amd64,linux/arm64 --dest "$ref-full"
 index "$manifest-full"
+
+tar -C "$root/context" -cf - Dockerfile payload | "$IMGBUILD" build --dockerfile Dockerfile --context - \
+  --work "$root/archive" --cache-repo "$IMGBUILD_CACHE_REPO" --platforms linux/arm64,linux/amd64 --dest "$ref-archive"
+curl -fsS -H "$accept" "$manifest-full" > "$root/full.json"
+curl -fsS -H "$accept" "$manifest-archive" | cmp "$root/full.json" -

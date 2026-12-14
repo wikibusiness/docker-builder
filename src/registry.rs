@@ -77,7 +77,7 @@ async fn local_get(digest: &str) -> Option<Bytes> {
     disk(digest)?;
     let d = digest.to_string();
     let b = tokio::task::spawn_blocking(move || crate::exec::local_content(&d)).await.ok()??;
-    (format!("sha256:{}", hex::encode(sha2::Sha256::digest(&b))) == digest).then(|| {
+    (crate::sha(&b) == digest).then(|| {
         disk_put(digest, &b);
         b
     })
@@ -85,7 +85,7 @@ async fn local_get(digest: &str) -> Option<Bytes> {
 
 fn disk_put(digest: &str, body: &Bytes) {
     let Some(p) = disk(digest) else { return };
-    if format!("sha256:{}", hex::encode(sha2::Sha256::digest(body))) != digest {
+    if crate::sha(body) != digest {
         return;
     }
     let tmp = p.with_extension(format!("part{}", crate::exec::uniq()));
@@ -173,6 +173,19 @@ impl Reg {
         Ok(mk().bearer_auth(t).send().await?)
     }
 
+    pub async fn platform(&self, repo: &str, platform: &str, (body, ct, mut digest): (Bytes, String, String)) -> Result<(serde_json::Value, serde_json::Value, String)> {
+        let mut m: serde_json::Value = serde_json::from_slice(&body)?;
+        if ct.contains("index") || ct.contains("manifest.list") || m["manifests"].is_array() {
+            let (os, arch) = platform.split_once('/').context("platform os/arch")?;
+            digest = m["manifests"].as_array().context("manifests")?.iter()
+                .find(|e| e["platform"]["os"] == os && e["platform"]["architecture"] == arch)
+                .with_context(|| format!("{repo} has no {platform} image"))?["digest"].as_str().context("digest")?.to_string();
+            m = serde_json::from_slice(&self.manifest(repo, &digest).await?.0)?;
+        }
+        let cfg = self.get_blob(repo, m["config"]["digest"].as_str().context("config digest")?).await?;
+        Ok((m, serde_json::from_slice(&cfg)?, digest))
+    }
+
     pub async fn manifest(&self, repo: &str, reference: &str) -> Result<(Bytes, String, String)> {
         let ct_of = |body: &Bytes| serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v["mediaType"].as_str().map(String::from)).unwrap_or_default();
         if let Some(body) = disk_get(reference) {
@@ -181,7 +194,7 @@ impl Reg {
         if let Some(body) = local_get(reference).await {
             return Ok((body.clone(), ct_of(&body), reference.to_string()));
         }
-        let tag = disk(&format!("sha256:{}", hex::encode(sha2::Sha256::digest(format!("tag {}/{repo}:{reference}", self.base)))))
+        let tag = disk(&crate::sha(format!("tag {}/{repo}:{reference}", self.base).as_bytes()))
             .filter(|_| !reference.starts_with("sha256:"));
         if let Some(t) = &tag {
             // ponytail: like `docker build` without --pull, a tag resolves to what this machine last saw; unlike
@@ -200,7 +213,7 @@ impl Reg {
         }
         let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         let body = r.bytes().await?;
-        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&body)));
+        let digest = crate::sha(&body);
         if digest == reference || tag.is_some() {
             disk_put(&digest, &body);
         }
@@ -263,7 +276,7 @@ impl Reg {
     pub async fn get_blob_file(&self, repo: &str, digest: &str, path: &Path) -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let (d, p) = (digest.to_string(), path.to_path_buf());
-        if tokio::task::spawn_blocking(move || crate::exec::local_content_file(&d, &p)).await.unwrap_or(false) {
+        if !self.base.starts_with("http://") && tokio::task::spawn_blocking(move || crate::exec::local_content_file(&d, &p)).await.unwrap_or(false) {
             return Ok(());
         }
         let url = format!("{}/v2/{repo}/blobs/{digest}", self.base);
@@ -293,12 +306,7 @@ impl Reg {
         if size as usize <= CHUNK {
             return self.put_blob(repo, digest, Bytes::from(tokio::fs::read(path).await?)).await;
         }
-        let url = format!("{}/v2/{repo}/blobs/uploads/", self.base);
-        let r = self.send(repo, || self.c.post(&url).header("Content-Length", "0")).await?;
-        if !r.status().is_success() {
-            bail!("POST upload {repo}: {}", r.status());
-        }
-        let mut loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
+        let mut loc = self.start_upload(repo).await?;
         let mut f = tokio::fs::File::open(path).await?;
         let mut off = 0u64;
         while off < size {
@@ -315,13 +323,7 @@ impl Reg {
             loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
             off = end + 1;
         }
-        let sep = if loc.contains('?') { '&' } else { '?' };
-        let put = format!("{loc}{sep}digest={digest}");
-        let r = self.send(repo, || self.c.put(&put).header("Content-Length", "0")).await?;
-        if !r.status().is_success() {
-            bail!("PUT blob {digest}: {} {}", r.status(), r.text().await.unwrap_or_default());
-        }
-        Ok(())
+        self.finish_upload(repo, digest, loc, Bytes::new()).await
     }
 
     fn abs(&self, loc: &str) -> String {
@@ -329,21 +331,29 @@ impl Reg {
     }
 
     pub async fn mount(&self, repo: &str, digest: &str, from: &str) -> Result<bool> {
-        let url = format!("{}/v2/{repo}/blobs/uploads/?mount={digest}&from={from}", self.base);
-        let r = self.send(repo, || self.c.post(&url).header("Content-Length", "0")).await?;
+        let url = format!("{}/v2/{repo}/blobs/uploads/", self.base);
+        let r = self.send(repo, || self.c.post(&url).query(&[("mount", digest), ("from", from)]).header("Content-Length", "0")).await?;
         Ok(r.status() == StatusCode::CREATED)
     }
 
     pub async fn put_blob(&self, repo: &str, digest: &str, body: Bytes) -> Result<()> {
+        self.finish_upload(repo, digest, self.start_upload(repo).await?, body).await
+    }
+
+    async fn start_upload(&self, repo: &str) -> Result<String> {
         let url = format!("{}/v2/{repo}/blobs/uploads/", self.base);
         let r = self.send(repo, || self.c.post(&url).header("Content-Length", "0")).await?;
         if !r.status().is_success() {
             bail!("POST upload {repo}: {}", r.status());
         }
-        let loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
+        Ok(self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?))
+    }
+
+    async fn finish_upload(&self, repo: &str, digest: &str, loc: String, body: Bytes) -> Result<()> {
         let sep = if loc.contains('?') { '&' } else { '?' };
         let put = format!("{loc}{sep}digest={digest}");
-        let r = self.send(repo, || self.c.put(&put).header("Content-Type", "application/octet-stream").body(body.clone())).await?;
+        let r = self.send(repo, || self.c.put(&put).header("Content-Type", "application/octet-stream")
+            .header("Content-Length", body.len()).body(body.clone())).await?;
         if !r.status().is_success() {
             bail!("PUT blob {digest}: {} {}", r.status(), r.text().await.unwrap_or_default());
         }

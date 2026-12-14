@@ -9,7 +9,8 @@
 //! machine's CPU); stages marked `FROM --platform=$BUILDPLATFORM` always run natively.
 
 use crate::dockerfile::{self, Instr, Stage};
-use crate::layer::{Hashing, file_digest};
+use crate::{MANIFEST, oci_manifest, sha};
+use crate::layer::{LayerTar, file_digest, finish_layer, plain_of, start_layer, start_layer_as};
 use crate::registry::{Reg, Ref};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -76,15 +77,11 @@ fn scoped_key(scope: Option<&str>, key: String) -> String {
     }
 }
 
-fn sha(b: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(b)))
-}
-
 fn arch_of(platform: &str) -> &str {
     platform.split('/').nth(1).unwrap_or("amd64")
 }
 
-fn oci_layer_type(t: &str) -> String {
+pub(crate) fn oci_layer_type(t: &str) -> String {
     match t {
         "application/vnd.docker.image.rootfs.diff.tar.gzip" => "application/vnd.oci.image.layer.v1.tar+gzip",
         "application/vnd.docker.image.rootfs.diff.tar.zstd" => "application/vnd.oci.image.layer.v1.tar+zstd",
@@ -177,13 +174,11 @@ fn is_glob(s: &str) -> bool {
 }
 
 /// .dockerignore: the last matching pattern decides, and a pattern that matches a directory covers its contents.
+#[derive(Default)]
 struct Ignore(Vec<(bool, Vec<String>)>);
 
 impl Ignore {
-    fn load(context: &Path, dockerfile: &Path) -> Ignore {
-        let text = fs::read_to_string(format!("{}.dockerignore", dockerfile.display()))
-            .or_else(|_| fs::read_to_string(context.join(".dockerignore")))
-            .unwrap_or_default();
+    fn parse(text: &str) -> Ignore {
         Ignore(
             text.lines()
                 .map(str::trim)
@@ -198,6 +193,7 @@ impl Ignore {
     }
 
     fn excluded(&self, rel: &str) -> bool {
+        if self.0.is_empty() { return false; }
         let comps: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
         let mut ex = false;
         for (neg, pat) in &self.0 {
@@ -221,73 +217,164 @@ fn match_comps(p: &[String], s: &[&str]) -> bool {
     }
 }
 
-/// `p` resolved inside `root` as if `root` were `/`: symlinks are followed but cannot leave it.
-fn resolve(root: &Path, p: &str, follow_last: bool) -> Result<String> {
-    let mut out: Vec<String> = vec![];
-    let mut todo: Vec<String> = p.split('/').filter(|c| !c.is_empty()).map(String::from).rev().collect();
-    let mut hops = 0;
-    while let Some(c) = todo.pop() {
-        match c.as_str() {
-            "." => continue,
-            ".." => {
-                out.pop();
-                continue;
-            }
-            _ => {}
-        }
-        let cand = root.join(out.join("/")).join(&c);
-        match fs::symlink_metadata(&cand) {
-            Ok(m) if m.file_type().is_symlink() && (!todo.is_empty() || follow_last) => {
-                hops += 1;
-                ensure!(hops < 64, "too many symlinks resolving {p}");
-                let t = fs::read_link(&cand)?.to_string_lossy().to_string();
-                if t.starts_with('/') {
-                    out.clear();
-                }
-                todo.extend(t.split('/').filter(|c| !c.is_empty()).map(String::from).rev());
-            }
-            _ => out.push(c),
-        }
-    }
-    Ok(out.join("/"))
+#[derive(Clone, Copy)]
+enum Tree<'a> {
+    Context(&'a Path, &'a Ignore),
+    Image(&'a Files),
 }
 
-/// Paths (relative to `root`, resolved) matching `pattern`, a path that may hold globs.
-fn glob(root: &Path, files: Option<&Files>, pattern: &str) -> Result<Vec<String>> {
-    let mut cands = vec![String::new()];
-    let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
-    for (i, comp) in comps.iter().enumerate() {
-        let last = i + 1 == comps.len();
-        let mut next = vec![];
-        for c in &cands {
-            if is_glob(comp) {
-                let mut names: Vec<String> = match files {
-                    Some(f) => f.names(c).cloned().collect(),
-                    None => fs::read_dir(root.join(c)).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect(),
-                };
-                names.sort();
-                for n in names.into_iter().filter(|n| fnmatch(comp.as_bytes(), n.as_bytes())) {
-                    next.push(format!("{c}/{n}"));
+impl<'a> Tree<'a> {
+    fn resolve(self, p: &str, follow_last: bool) -> Result<String> {
+        let mut out = String::new();
+        let mut todo: Vec<_> = p.split('/').filter(|c| !c.is_empty()).map(String::from).rev().collect();
+        let mut hops = 0;
+        while let Some(c) = todo.pop() {
+            match c.as_str() {
+                "." => continue,
+                ".." => {
+                    out.truncate(out.rfind('/').unwrap_or(0));
+                    continue;
                 }
-            } else {
-                next.push(format!("{c}/{comp}"));
+                _ => {}
+            }
+            let parent = out.len();
+            if parent > 0 { out.push('/'); }
+            out.push_str(&c);
+            if todo.is_empty() && !follow_last { break; }
+            let target = match self {
+                Self::Image(f) => match f.at.get(&out) {
+                    Some((Kind::Link(t), _)) => t.clone(),
+                    _ => continue,
+                },
+                Self::Context(root, _) => {
+                    let path = root.join(&out);
+                    if !path.is_symlink() { continue; }
+                    fs::read_link(path)?
+                }
+            };
+            hops += 1;
+            ensure!(hops < 64, "too many symlinks resolving {p}");
+            out.truncate(if target.is_absolute() { 0 } else { parent });
+            todo.extend(target.to_string_lossy().split('/').filter(|c| !c.is_empty()).map(String::from).rev());
+        }
+        Ok(out)
+    }
+
+    fn names(self, dir: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Image(f) => Ok(f.kids.get(dir).into_iter().flatten().cloned().collect()),
+            Self::Context(root, _) => {
+                let mut names = list_dir(&root.join(dir))?;
+                names.sort();
+                Ok(names)
             }
         }
-        cands = next
-            .into_iter()
-            .map(|c| match files {
-                Some(f) => f.resolve(&c, !last),
-                None => resolve(root, &c, !last),
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|c| match files {
-                Some(f) => f.at.contains_key(c),
-                None => fs::symlink_metadata(root.join(c)).is_ok(),
-            })
-            .collect();
     }
-    Ok(cands)
+
+    fn glob(self, pattern: &str) -> Result<Vec<String>> {
+        let mut paths = vec![String::new()];
+        let mut parts = pattern.split('/').filter(|c| !c.is_empty() && *c != ".").peekable();
+        while let Some(part) = parts.next() {
+            let mut next = vec![];
+            for dir in paths {
+                let mut add = |name: &str| -> Result<()> {
+                    let p = self.resolve(&format!("{dir}/{name}"), parts.peek().is_some())?;
+                    if match self {
+                        Self::Image(f) => f.at.contains_key(&p),
+                        Self::Context(root, _) => fs::symlink_metadata(root.join(&p)).is_ok(),
+                    } {
+                        next.push(p);
+                    }
+                    Ok(())
+                };
+                if is_glob(part) {
+                    for name in self.names(&dir).unwrap_or_default() {
+                        if fnmatch(part.as_bytes(), name.as_bytes()) { add(&name)?; }
+                    }
+                } else {
+                    add(part)?;
+                }
+            }
+            paths = next;
+        }
+        Ok(paths)
+    }
+
+    fn stat(self, rel: &str) -> Result<Option<(Kind, Meta)>> {
+        let path = match self {
+            Self::Image(_) if rel.is_empty() => return Ok(Some((Kind::Dir, Meta::default()))),
+            Self::Image(f) => return f.at.get(rel).cloned().map(Some).with_context(|| format!("{rel} not found")),
+            Self::Context(root, _) => root.join(rel),
+        };
+        let m = fs::symlink_metadata(&path)?;
+        let kind = if m.is_symlink() { Kind::Link(fs::read_link(path)?) }
+            else if m.is_dir() { Kind::Dir }
+            else if m.is_file() { Kind::File(path) }
+            else { return Ok(None) };
+        let mtime = std::os::unix::fs::MetadataExt::mtime(&m).max(0) as u64;
+        Ok(Some((kind, Meta { mode: m.permissions().mode() & 0o7777, mtime, ..Default::default() })))
+    }
+
+    fn ignore(self) -> &'a Ignore {
+        match self {
+            Self::Context(_, ignore) => ignore,
+            Self::Image(f) => &f.ignore,
+        }
+    }
+
+    fn walk(self, rel: &str, dest: &str, out: &mut Vec<Entry>) -> Result<()> {
+        for name in self.names(rel)? {
+            let src = child(rel, &name);
+            let excluded = self.ignore().excluded(&src);
+            if excluded && !self.ignore().has_exceptions() {
+                continue;
+            }
+            let Some((kind, meta)) = self.stat(&src)? else { continue };
+            let path = child(dest, &name);
+            if matches!(kind, Kind::Dir) {
+                if !excluded { out.push(Entry { path: path.clone(), kind, meta }); }
+                self.walk(&src, &path, out)?;
+            } else if !excluded {
+                out.push(Entry { path, kind, meta });
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_entries(self, sources: &[String], dest: &str, chown: Option<(u64, u64)>, chmod: Option<u32>) -> Result<Vec<Entry>> {
+        let into_dir = dest.ends_with('/') || sources.len() > 1 || sources.iter().any(|s| is_glob(s));
+        let dest = dest.trim_matches('/');
+        let mut out = vec![];
+        for src in sources {
+            let matches = self.glob(dockerfile::clean_src(src))?;
+            ensure!(!matches.is_empty(), "COPY source {src} not found");
+            for rel in matches {
+                if self.ignore().excluded(&rel) { continue; }
+                let Some((mut kind, mut meta)) = self.stat(&rel)? else { continue };
+                let source = if matches!(kind, Kind::Link(_)) {
+                    let target = self.resolve(&rel, true)?;
+                    (kind, meta) = self.stat(&target)?.with_context(|| format!("COPY source {rel}"))?;
+                    if let Kind::Slice(p, ..) = &mut kind { *p = Arc::new(p.as_ref().clone()); }
+                    target
+                } else { rel.clone() };
+                if matches!(kind, Kind::Dir) {
+                    self.walk(&source, dest, &mut out)?;
+                } else {
+                    let path = if into_dir { child(dest, rel.rsplit('/').next().unwrap()) } else { dest.to_string() };
+                    out.push(Entry { path, meta, kind });
+                }
+            }
+        }
+        for e in &mut out {
+            if let Some(owner) = chown { (e.meta.uid, e.meta.gid) = owner; }
+            if let Some(mode) = chmod { e.meta.mode = mode; }
+        }
+        Ok(out)
+    }
+}
+
+fn child(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -302,113 +389,90 @@ struct Meta {
 enum Kind {
     Dir,
     File(PathBuf),
+    Data(Bytes),
     Link(PathBuf),
-    /// a file's bytes inside an uncompressed tar: its path, offset, length, and whether it is executable
-    Slice(Arc<PathBuf>, u64, u64, bool),
-}
-
-/// Reads bytes `off..end` of a file, without moving a shared cursor.
-struct SliceReader {
-    f: Arc<File>,
-    off: u64,
-    end: u64,
-}
-
-impl Read for SliceReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = (buf.len() as u64).min(self.end - self.off) as usize;
-        if n == 0 {
-            return Ok(0);
-        }
-        let n = std::os::unix::fs::FileExt::read_at(self.f.as_ref(), &mut buf[..n], self.off)?;
-        self.off += n as u64;
-        Ok(n)
-    }
-}
-
-/// An extracted filesystem, in memory: regular files stay in uncompressed tars instead of being written
-/// out, as creating thousands of small files is most of an extract's time (2 s for a 5000-file venv on
-/// macOS).
-#[derive(Clone)]
-enum Node {
-    Dir,
-    File(Arc<PathBuf>, u64, u64, bool),
-    Link(PathBuf),
+    Slice(Arc<PathBuf>, u64, u64),
 }
 
 #[derive(Default)]
 struct Files {
-    at: HashMap<String, Node>,
+    ignore: Ignore,
+    at: HashMap<String, (Kind, Meta)>,
     kids: HashMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl Files {
-    /// Puts `n` at `rel`, making missing parent directories.
-    fn put(&mut self, rel: &str, n: Node) {
-        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        if !dir.is_empty() && !matches!(self.at.get(dir), Some(Node::Dir)) {
-            self.remove_tree(dir);
-            self.put(dir, Node::Dir);
+    fn context_tar(mut input: impl Read) -> Result<Self> {
+        let mut files = Self::default();
+        for entry in tar::Archive::new(&mut input).entries()? {
+            let mut entry = entry?;
+            if entry.header().entry_type().is_pax_global_extensions() { continue; }
+            let path = entry.path()?;
+            ensure!(path.is_relative() && path.to_str().is_some() && path.components().count() <= 256
+                && !path.components().any(|c| c == std::path::Component::ParentDir), "invalid context path: {}", path.display());
+            let rel = norm_path(&path);
+            if rel.is_empty() { continue; }
+            let ty = entry.header().entry_type();
+            ensure!(!files.at.contains_key(&rel) || ty.is_dir() && matches!(files.at[&rel].0, Kind::Dir), "duplicate context entry: {rel}");
+            let mode = match ty {
+                tar::EntryType::Symlink if cfg!(target_os = "macos") => 0o755,
+                tar::EntryType::Symlink => 0o777,
+                _ => entry.header().mode()? & 0o755,
+            };
+            let kind = match ty {
+                tar::EntryType::Directory => Kind::Dir,
+                tar::EntryType::Symlink => Kind::Link(entry.link_name()?.context("missing symlink target")?.into_owned()),
+                tar::EntryType::Regular => {
+                    let mut buf = Vec::with_capacity(entry.size().min(1 << 20) as usize);
+                    entry.read_to_end(&mut buf)?;
+                    ensure!(buf.len() as u64 == entry.size(), "truncated context file: {rel}");
+                    Kind::Data(buf.into())
+                }
+                _ => bail!("unsupported context entry: {rel}"),
+            };
+            files.put(rel, kind, Meta { mode, ..Meta::default() });
         }
+        io::copy(&mut input, &mut io::sink())?;
+        Ok(files)
+    }
+    fn put(&mut self, rel: String, kind: Kind, meta: Meta) {
+        if matches!(kind, Kind::Dir) && let Some((Kind::Dir, m)) = self.at.get_mut(&rel) {
+            *m = meta;
+            return;
+        }
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
+        if !dir.is_empty() && !matches!(self.at.get(dir), Some((Kind::Dir, _))) {
+            self.put(dir.to_string(), Kind::Dir, Meta { mode: 0o755, ..Default::default() });
+        }
+        self.clear_children(&rel);
         self.kids.entry(dir.to_string()).or_default().insert(name.to_string());
-        self.at.insert(rel.to_string(), n);
+        self.at.insert(rel, (kind, meta));
     }
 
-    fn remove_tree(&mut self, rel: &str) {
-        let Some(n) = self.at.remove(rel) else { return };
-        if matches!(n, Node::Dir) {
-            for k in self.kids.remove(rel).unwrap_or_default() {
-                self.remove_tree(&format!("{rel}/{k}"));
+    fn clear_children(&mut self, dir: &str) {
+        if let Some(names) = self.kids.remove(dir) {
+            for name in names {
+                let path = child(dir, &name);
+                self.at.remove(&path);
+                self.clear_children(&path);
             }
-        }
-        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        if let Some(k) = self.kids.get_mut(dir) {
-            k.remove(name);
         }
     }
 
-    fn names(&self, dir: &str) -> impl Iterator<Item = &String> {
-        self.kids.get(dir).into_iter().flatten()
-    }
-
-    /// `p` with symlinks resolved, as `resolve` does on disk.
-    fn resolve(&self, p: &str, follow_last: bool) -> Result<String> {
-        let mut out: Vec<String> = vec![];
-        let mut todo: Vec<String> = p.split('/').filter(|c| !c.is_empty()).map(String::from).rev().collect();
-        let mut hops = 0;
-        while let Some(c) = todo.pop() {
-            match c.as_str() {
-                "." => continue,
-                ".." => {
-                    out.pop();
-                    continue;
-                }
-                _ => {}
-            }
-            out.push(c);
-            if let Some(Node::Link(t)) = self.at.get(&out.join("/")) {
-                if todo.is_empty() && !follow_last {
-                    break;
-                }
-                hops += 1;
-                ensure!(hops < 64, "too many symlinks resolving {p}");
-                out.pop();
-                let t = t.to_string_lossy();
-                if t.starts_with('/') {
-                    out.clear();
-                }
-                todo.extend(t.split('/').filter(|c| !c.is_empty()).map(String::from).rev());
-            }
+    fn remove(&mut self, dir: &str, name: &str) {
+        let path = child(dir, name);
+        if self.at.remove(&path).is_some() {
+            self.clear_children(&path);
+            if let Some(names) = self.kids.get_mut(dir) { names.remove(name); }
         }
-        Ok(out.join("/"))
     }
 
     fn read(&self, rel: &str) -> Option<Vec<u8>> {
-        let Some(Node::File(p, off, len, _)) = self.at.get(&self.resolve(rel, true).ok()?) else { return None };
-        let mut f = File::open(p.as_ref()).ok()?;
-        io::Seek::seek(&mut f, io::SeekFrom::Start(*off)).ok()?;
+        let (kind, _) = self.at.get(&Tree::Image(self).resolve(rel, true).ok()?)?;
+        if let Kind::Data(data) = kind { return Some(data.to_vec()); }
+        let Kind::Slice(p, off, len) = kind else { return None };
         let mut v = vec![0; *len as usize];
-        f.read_exact(&mut v).ok()?;
+        std::os::unix::fs::FileExt::read_exact_at(&File::open(p.as_ref()).ok()?, &mut v, *off).ok()?;
         Some(v)
     }
 }
@@ -418,130 +482,6 @@ struct Entry {
     path: String,
     kind: Kind,
     meta: Meta,
-}
-
-/// The zstd stream of a layer, and optionally the same tar uncompressed (see `plain_of`).
-struct Tee {
-    enc: zstd::Encoder<'static, Hashing<BufWriter<File>>>,
-    plain: Option<BufWriter<File>>,
-}
-
-impl Write for Tee {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let n = self.enc.write(b)?;
-        if let Some(p) = &mut self.plain {
-            p.write_all(&b[..n])?;
-        }
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.enc.flush()
-    }
-}
-
-/// Hands `inner` 1 MB writes (the tar writer makes 8 KB ones) and hashes them on another thread, so the
-/// uncompressed digest (the diff id) costs no time next to compression.
-struct ParHash<W: Write> {
-    inner: W,
-    buf: Vec<u8>,
-    n: u64,
-    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-    hasher: Option<std::thread::JoinHandle<Sha256>>,
-}
-
-impl<W: Write> ParHash<W> {
-    fn new(inner: W) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let hasher = std::thread::spawn(move || {
-            let mut h = Sha256::new();
-            for c in rx {
-                h.update(&c);
-            }
-            h
-        });
-        ParHash { inner, buf: Vec::with_capacity(1 << 20), n: 0, tx: Some(tx), hasher: Some(hasher) }
-    }
-
-    fn send(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        self.inner.write_all(&self.buf)?;
-        let c = std::mem::replace(&mut self.buf, Vec::with_capacity(1 << 20));
-        self.tx.as_ref().unwrap().send(c).map_err(|_| io::Error::other("hash thread gone"))
-    }
-
-    /// The digest of everything written, and `inner`.
-    fn finish(mut self) -> Result<(String, W)> {
-        self.send()?;
-        drop(self.tx.take());
-        let h = self.hasher.take().unwrap().join().map_err(|_| anyhow::anyhow!("hash thread panicked"))?;
-        Ok((hex::encode(h.finalize()), self.inner))
-    }
-}
-
-impl<W: Write> Write for ParHash<W> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(b);
-        self.n += b.len() as u64;
-        if self.buf.len() >= 1 << 20 {
-            self.send()?;
-        }
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-type LayerTar = tar::Builder<ParHash<Tee>>;
-
-/// A layer's uncompressed tar, kept next to it when a later step reads the layer (a builder stage's RUN, read
-/// by `COPY --from`): extract and the next incremental run then skip decompressing it.
-fn plain_of(layer: &Path) -> PathBuf {
-    layer.with_extension("tar")
-}
-
-/// A zstd layer being written to a temporary file in `out_dir`; `finish_layer` names it by its digest.
-fn start_layer(out_dir: &Path) -> Result<(PathBuf, LayerTar)> {
-    start_layer_as(out_dir, false)
-}
-
-fn start_layer_as(out_dir: &Path, plain: bool) -> Result<(PathBuf, LayerTar)> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    fs::create_dir_all(out_dir)?;
-    let tmp = out_dir.join(format!(".tmp-{}-{}", uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let file = Hashing { inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), h: Sha256::new(), n: 0 };
-    let mut enc = zstd::Encoder::new(file, 3)?;
-    enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
-    let plain = match plain && std::env::var("IMGBUILD_NO_PLAIN").map_or(true, |v| v.is_empty() || v == "0") {
-        true => Some(BufWriter::with_capacity(1 << 20, File::create(plain_of(&tmp))?)),
-        false => None,
-    };
-    Ok((tmp, tar::Builder::new(ParHash::new(Tee { enc, plain }))))
-}
-
-fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<crate::layer::Layer> {
-    let (diff_id, Tee { enc, plain }) = b.into_inner()?.finish()?;
-    let mut file = enc.finish()?;
-    file.flush()?;
-    let digest = hex::encode(file.h.clone().finalize());
-    let size = file.n;
-    drop(file);
-    let path = out_dir.join(&digest);
-    if let Some(mut p) = plain {
-        p.flush()?;
-        drop(p);
-        // ponytail: a big layer (crawler's 2.7 GB browser) is not kept twice on disk; reading it decompresses
-        // instead (~1.5 GB/s).
-        if fs::metadata(plain_of(&tmp))?.len() > 512 << 20 {
-            fs::remove_file(plain_of(&tmp))?;
-        } else {
-            fs::rename(plain_of(&tmp), plain_of(&path))?;
-        }
-    }
-    fs::rename(&tmp, &path)?;
-    Ok(crate::layer::Layer { path, digest: format!("sha256:{digest}"), diff_id: format!("sha256:{diff_id}"), size })
 }
 
 /// The tar entries of a layer file, from its plain sibling when it has one.
@@ -587,32 +527,21 @@ fn is_under(p: &str, root: &str) -> bool {
 /// `old` with `delta` (a layer of what changed since) applied: one layer, as if the step had made it all at
 /// once. None when an entry of `old` is a hard link to a file `delta` replaces.
 fn merge_layer(old: &Path, delta: &Path, out_dir: &Path) -> Result<Option<(crate::layer::Layer, Dirs)>> {
-    let (mut paths, mut gone, mut opaque) = (std::collections::HashSet::new(), std::collections::HashSet::new(), vec![]);
+    let (mut paths, mut hidden) = (HashSet::new(), HashSet::new());
     for e in tar::Archive::new(open_layer(delta)?).entries()? {
         let p = norm_path(&e?.path()?);
-        let (dir, base) = p.rsplit_once('/').map_or(("", p.as_str()), |(d, b)| (d, b));
-        if base == ".wh..wh..opq" {
-            opaque.push(dir.to_string());
-        } else if let Some(b) = base.strip_prefix(".wh.") {
-            gone.insert(if dir.is_empty() { b.to_string() } else { format!("{dir}/{b}") });
-        } else {
-            paths.insert(p);
+        let (dir, base) = p.rsplit_once('/').unwrap_or(("", &p));
+        match base.strip_prefix(".wh.") {
+            Some(".wh..opq") => { hidden.insert(dir.to_string()); }
+            Some(name) => {
+                let target = child(dir, name);
+                hidden.insert(target.clone());
+                paths.insert(target);
+            }
+            None => { paths.insert(p); }
         }
     }
-    let shadowed = |p: &str| {
-        paths.contains(p) || opaque.iter().any(|o| p != o && is_under(p, o)) || {
-            let mut a = p;
-            loop {
-                if gone.contains(a) {
-                    break true;
-                }
-                match a.rsplit_once('/') {
-                    Some((x, _)) => a = x,
-                    None => break false,
-                }
-            }
-        }
-    };
+    let shadowed = |p: &str| paths.contains(p) || hidden.contains("") || p.match_indices('/').any(|(i, _)| hidden.contains(&p[..i]));
     let (tmp, mut b) = start_layer(out_dir)?;
     let mut dirs = BTreeMap::new();
     for (f, is_old) in [(old, true), (delta, false)] {
@@ -658,6 +587,20 @@ fn canonical(entries: &mut [Entry], epoch: u64) {
     }
 }
 
+fn missing_parents(entries: &[Entry], dest: &str) -> Vec<String> {
+    let mut have: HashSet<_> = entries.iter().map(|e| e.path.as_str()).collect();
+    let mut missing = vec![];
+    let parents = entries.iter().filter_map(|e| e.path.rsplit_once('/').map(|(dir, _)| dir));
+    for mut path in parents.chain([dest]) {
+        while !path.is_empty() && have.insert(path) {
+            missing.push(path.to_string());
+            let Some((parent, _)) = path.rsplit_once('/') else { break };
+            path = parent;
+        }
+    }
+    missing
+}
+
 /// The Python package a path belongs to (`site-packages/<name>...`, version and suffixes dropped, so a package's
 /// directory, its `-1.2.3.dist-info` and its `.libs` agree), or None outside site-packages.
 fn pkg_key(path: &str) -> Option<String> {
@@ -692,19 +635,9 @@ fn split_by_package(all: Vec<Entry>, n: usize) -> Vec<Vec<Entry>> {
         buckets.entry(b).or_default().push(e);
     }
     for b in buckets.values_mut() {
-        let mut have: std::collections::HashSet<String> = b.iter().map(|e| e.path.clone()).collect();
-        let mut extra = vec![];
-        for e in b.iter() {
-            let mut at = e.path.len();
-            while let Some(i) = e.path[..at].rfind('/') {
-                at = i;
-                if have.insert(e.path[..at].to_string())
-                    && let Some(d) = dirs.get(&e.path[..at]) {
-                        extra.push(d.clone());
-                    }
-            }
+        for parent in missing_parents(b, "") {
+            if let Some(dir) = dirs.get(&parent) { b.push(dir.clone()); }
         }
-        b.extend(extra);
     }
     buckets.into_values().collect()
 }
@@ -727,13 +660,14 @@ fn write_tree_to_disk(entries: &[Entry], root: &Path) -> Result<()> {
             Kind::Dir => {
                 fs::create_dir_all(&p)?;
             }
+            Kind::Data(data) => fs::write(&p, data)?,
             Kind::File(src) => {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 fs::copy(src, &p)?;
             }
-            Kind::Slice(arc, off, len, _) => {
+            Kind::Slice(arc, off, len) => {
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -766,16 +700,7 @@ async fn export_tree(b: &Arc<B>, state: &State, prefix: &str, dest: &Path) -> Re
     let rf = b.materialize(state, std::slice::from_ref(&p)).await?;
     let _ = fs::remove_dir_all(dest);
     fs::create_dir_all(dest)?;
-    let entries = copy_entries(
-        &rf.dir,
-        Some(&rf.files),
-        Some(&rf.meta),
-        None,
-        &[format!("/{p}")],
-        "/",
-        None,
-        None,
-    )?;
+    let entries = Tree::Image(&rf).copy_entries(&[format!("/{p}")], "/", None, None)?;
     write_tree_to_disk(&entries, dest)?;
     Ok(())
 }
@@ -799,6 +724,11 @@ fn write_layer(entries: &[Entry], out_dir: &Path) -> Result<crate::layer::Layer>
                 hd.set_size(0);
                 b.append_data(&mut hd, format!("{}/", e.path), io::empty())?;
             }
+            Kind::Data(data) => {
+                hd.set_entry_type(tar::EntryType::Regular);
+                hd.set_size(data.len() as u64);
+                b.append_data(&mut hd, &e.path, data.as_ref())?;
+            }
             Kind::File(src) => {
                 let f = File::open(src).with_context(|| src.display().to_string())?;
                 hd.set_entry_type(tar::EntryType::Regular);
@@ -810,12 +740,12 @@ fn write_layer(entries: &[Entry], out_dir: &Path) -> Result<crate::layer::Layer>
                 hd.set_size(0);
                 b.append_link(&mut hd, &e.path, target)?;
             }
-            Kind::Slice(p, off, _, _) if linked.contains_key(&(Arc::as_ptr(p) as usize, *off)) => {
+            Kind::Slice(p, off, _) if linked.contains_key(&(Arc::as_ptr(p) as usize, *off)) => {
                 hd.set_entry_type(tar::EntryType::Link);
                 hd.set_size(0);
                 b.append_link(&mut hd, &e.path, linked[&(Arc::as_ptr(p) as usize, *off)])?;
             }
-            Kind::Slice(p, off, len, _) => {
+            Kind::Slice(p, off, len) => {
                 linked.insert((Arc::as_ptr(p) as usize, *off), &e.path);
                 let f = match open.get(p) {
                     Some(f) => f.clone(),
@@ -948,15 +878,26 @@ pub fn local_content_file(digest: &str, path: &Path) -> bool {
 #[derive(Clone)]
 struct Xfer(Option<PathBuf>);
 
-/// A tar of one empty file `marker` at /, for `docker cp - ctr:/`: `layer_from_upper` finds the container's
-/// upper directory by it.
-fn marker_tar(marker: &str) -> Result<Vec<u8>> {
-    let mut b = tar::Builder::new(Vec::new());
-    let mut hd = tar::Header::new_gnu();
-    hd.set_mode(0o600);
-    hd.set_size(0);
-    b.append_data(&mut hd, marker, io::empty())?;
-    Ok(b.into_inner()?)
+fn copy_in(mut docker: Command, name: &str, layers: &[PathBuf], marker: bool) -> Result<()> {
+    let mut cp = docker.args(["cp", "--archive", "-", &format!("{name}:/")]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 20, cp.stdin.take().unwrap()));
+    for f in layers {
+        for e in tar::Archive::new(open_layer(f)?).entries()? {
+            let mut e = e?;
+            let rel = e.path()?.to_string_lossy().into_owned();
+            append_entry(&mut b, &mut e, &rel)?;
+        }
+    }
+    if marker {
+        let mut hd = tar::Header::new_gnu();
+        hd.set_mode(0o600);
+        hd.set_size(0);
+        b.append_data(&mut hd, format!(".{name}"), io::empty())?;
+    }
+    b.into_inner()?.flush()?;
+    let o = cp.wait_with_output()?;
+    ensure!(o.status.success(), "docker cp into {name}: {}", String::from_utf8_lossy(&o.stderr).trim());
+    Ok(())
 }
 
 /// What a RUN changed in container `name` (stopped; it has the empty file /`marker`), as a layer: its
@@ -973,8 +914,7 @@ fn layer_from_upper(docker: &dyn Fn() -> Command, xfer: &Xfer, marker: &str, out
     let globs: Vec<String> = roots.iter().map(|r| format!("{r}/{marker}")).collect();
     let out = if xfer.0.is_some() { format!("/xfer/{marker}.tar") } else { "-".into() };
     let script = format!(
-        // The marker goes once read, so a seed image committed from the container does not carry it.
-        "for f in {}; do [ -e \"$f\" ] && {{ tar -b 2048 --xattrs {} {} --exclude=./{marker} -C \"${{f%/{marker}}}\" -cf {out} .; s=$?; rm -f \"$f\"; exit $s; }}; done; exit 3",
+        "for f in {}; do [ -e \"$f\" ] && {{ rm -f \"$f\" || exit 1; exec tar -b 2048 --xattrs {} {} -C \"${{f%/{marker}}}\" -cf {out} .; }}; done; exit 3",
         globs.join(" "),
         // A pushed layer lists files in name order with mtimes clamped to the epoch (see `canonical`), so the same
         // files give the same digest; an intermediate layer is not pushed.
@@ -1364,63 +1304,47 @@ fn layer_from_container(docker: &dyn Fn() -> Command, name: &str, out_dir: &Path
     Ok(Some((finish_layer(b, tmp, out_dir)?, Arc::new(dirs))))
 }
 
-/// A filesystem extracted from image layers, with the ownership and modes the unprivileged extraction lost.
-struct Rootfs {
-    dir: PathBuf,
-    meta: HashMap<String, Meta>,
-    files: Files,
-}
-
 fn open_layer(path: &Path) -> Result<Box<dyn Read>> {
-    let mut f = File::open(path)?;
-    let mut magic = [0u8; 4];
-    let n = f.read(&mut magic)?;
-    drop(f);
-    let f = io::BufReader::with_capacity(1 << 20, File::open(path)?);
-    Ok(match &magic[..n] {
+    let mut f = io::BufReader::with_capacity(1 << 20, File::open(path)?);
+    Ok(match f.fill_buf()? {
         [0x1f, 0x8b, ..] => Box::new(flate2::read::GzDecoder::new(f)),
-        [0x28, 0xb5, 0x2f, 0xfd] => Box::new(zstd::Decoder::new(f)?),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => Box::new(zstd::Decoder::with_buffer(f)?),
         _ => Box::new(f),
     })
 }
 
-/// Applies layers in order (whiteouts included). With `prefixes`, only entries under them (and symlinks) are kept.
+fn wanted(rel: &str, prefixes: &[String]) -> bool {
+    prefixes.is_empty() || prefixes.iter().any(|p| p.is_empty() || is_under(rel, p) || is_under(p, rel))
+}
+
 /// The entries of `layer` an extract for `prefixes` uses, as an uncompressed tar at `out`. Whiteouts and
 /// symlinks always: a later path may resolve through them.
 fn layer_subset(layer: &Path, prefixes: &[String], out: &Path) -> Result<()> {
-    let mut prefixes = prefixes.to_vec();
+    let mut targets = HashSet::new();
     loop {
-        let keep = |rel: &str| {
-            prefixes.is_empty()
-                || prefixes.iter().any(|p| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/")))
-        };
         let tmp = out.with_extension(format!("tmp{}", uniq()));
         let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 20, File::create(&tmp)?));
-        let (mut kept, mut missing) = (std::collections::HashSet::new(), vec![]);
+        let before = targets.len();
         for e in tar::Archive::new(open_layer(layer)?).entries()? {
             let mut e = e?;
             let raw = e.path()?.to_string_lossy().to_string();
             let rel = raw.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/");
             let wh = rel.rsplit('/').next().is_some_and(|n| n.starts_with(".wh."));
-            if wh || e.header().entry_type().is_symlink() || keep(&rel) {
+            if wh || e.header().entry_type().is_symlink() || wanted(&rel, prefixes) || targets.contains(&rel) {
                 if e.header().entry_type() == tar::EntryType::Link {
                     let t = norm_path(&e.link_name()?.context("hard link without target")?);
-                    if !kept.contains(&t) {
-                        missing.push(t);
-                    }
+                    if !wanted(&t, prefixes) { targets.insert(t); }
                 }
                 append_entry(&mut b, &mut e, &raw)?;
-                kept.insert(rel);
             }
         }
         b.into_inner()?.flush()?;
         // A kept hard link whose target is outside the prefixes (cargo links target/release/x to deps/x-<hash>)
         // needs the target too: one more pass with it kept.
-        if missing.is_empty() {
+        if targets.len() == before {
             fs::rename(&tmp, out)?;
             return Ok(());
         }
-        prefixes.extend(missing);
     }
 }
 
@@ -1434,10 +1358,15 @@ struct CopyMap {
     fresh: bool,
 }
 
-/// Per added source layer its delta, and per removed one whether it touched the copy.
-type Deltas = (Vec<(String, Delta)>, Vec<bool>);
-/// A RUN's layer (none when it changed nothing) and its timings.
-type RunLayer = (Option<(crate::layer::Layer, Dirs)>, [f64; 3]);
+type RunLayer = (Option<Blob>, [f64; 3]);
+
+fn run_layer(docker: &dyn Fn() -> Command, upper: Option<&Xfer>, name: &str, work: &Path, targets: &[String], own_dirs: bool, epoch: Option<u64>) -> Result<Option<(crate::layer::Layer, Dirs)>> {
+    if let Some(x) = upper
+        && let Some(l) = layer_from_upper(docker, x, &format!(".{name}"), work, targets, epoch.is_none(), epoch.unwrap_or_default())? {
+        return Ok(Some(l));
+    }
+    layer_from_container(docker, name, work, targets, own_dirs, epoch.is_none())
+}
 
 enum Delta {
     /// The layer may change the copy in a way `copy_delta` does not follow.
@@ -1559,7 +1488,7 @@ fn sig<R: Read>(e: &mut tar::Entry<R>) -> Result<Sig> {
 /// nothing to install still rewrites an empty `.venv/.lock`, which otherwise makes every step after a
 /// `COPY --from` of the venv run again, where `docker build` finds them cached.
 fn redundant(delta: &Path, old: &[PathBuf]) -> Result<bool> {
-    let mut want: HashMap<String, Sig> = HashMap::new();
+    let mut want = BTreeMap::new();
     for e in tar::Archive::new(open_layer(delta)?).entries()? {
         let mut e = e?;
         let p = norm_path(&e.path()?);
@@ -1569,18 +1498,21 @@ fn redundant(delta: &Path, old: &[PathBuf]) -> Result<bool> {
         want.insert(p, sig(&mut e)?);
     }
     for l in old.iter().rev() {
-        if want.is_empty() {
-            break;
-        }
         for e in tar::Archive::new(open_layer(l)?).entries()? {
             let mut e = e?;
             let p = norm_path(&e.path()?);
             let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
-            match name.strip_prefix(".wh.") {
-                // Hidden in the copy: an entry the delta has there is new to it.
-                Some(".wh..opq") => if want.keys().any(|w| is_under(w, dir) && w != dir) { return Ok(false) },
-                Some(n) => if want.keys().any(|w| is_under(w, &if dir.is_empty() { n.to_string() } else { format!("{dir}/{n}") })) { return Ok(false) },
-                None => if let Some(w) = want.remove(&p) && sig(&mut e)? != w { return Ok(false) },
+            if let Some(n) = name.strip_prefix(".wh.") {
+                let opaque = n == ".wh..opq";
+                let target = if opaque { dir.to_string() } else { child(dir, n) };
+                if !opaque && want.contains_key(&target) { return Ok(false); }
+                let prefix = if target.is_empty() { target } else { format!("{target}/") };
+                if want.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix)) {
+                    return Ok(false);
+                }
+            } else if let Some(w) = want.remove(&p) {
+                if sig(&mut e)? != w { return Ok(false); }
+                if want.is_empty() { return Ok(true); }
             }
         }
     }
@@ -1596,16 +1528,11 @@ impl Drop for Tr {
     }
 }
 
-fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<(HashMap<String, Meta>, Files)> {
+fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<Files> {
     let tars = dir.with_extension("tars");
     let _ = fs::remove_dir_all(&tars);
     fs::create_dir_all(&tars)?;
-    let mut meta: HashMap<String, Meta> = HashMap::new();
     let mut files = Files::default();
-    let keep = |rel: &str| {
-        prefixes.is_empty()
-            || prefixes.iter().any(|p| p.is_empty() || rel == p || rel.starts_with(&format!("{p}/")) || p.starts_with(&format!("{rel}/")))
-    };
     // A layer's subset for some prefixes is kept (a few libraries out of a base image, nothing out of a
     // node_modules layer): the next extract skips decompressing the whole layer.
     let subsets = node_cache("subsets").filter(|_| !prefixes.is_empty() && !prefixes.iter().any(String::is_empty));
@@ -1630,184 +1557,55 @@ fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<(HashM
         let src = Arc::new(src);
         let t_sub = t_layer.elapsed().as_millis();
         let _tr = Tr(t_layer, t_sub, i);
-        let mut ar = tar::Archive::new(File::open(src.as_ref())?);
-        let mut skipped: HashMap<String, Node> = HashMap::new();
-        for e in ar.entries_with_seek()? {
+        let f = File::open(src.as_ref())?;
+        let small = f.metadata()?.len() <= 32 << 20;
+        let mut ar = tar::Archive::new(io::BufReader::with_capacity(if small { 1 << 20 } else { 512 }, f));
+        let mut skipped = HashMap::new();
+        let entries = if small { ar.entries()? } else { ar.entries_with_seek()? };
+        for e in entries {
             let e = e?;
-            let raw = e.path()?.to_string_lossy().to_string();
-            let rel: Vec<&str> = raw.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
-            if rel.is_empty() || rel.contains(&"..") {
-                continue;
-            }
-            let (name, parent) = (rel[rel.len() - 1], rel[..rel.len() - 1].join("/"));
-            if !name.starts_with(".wh.") && !e.header().entry_type().is_symlink() && !keep(&rel.join("/")) {
-                if matches!(e.header().entry_type(), tar::EntryType::Regular | tar::EntryType::Continuous) {
-                    let m = e.header().mode()?;
-                    skipped.insert(rel.join("/"), Node::File(src.clone(), e.raw_file_position(), e.size(), m & 0o111 != 0));
+            let path = e.path()?;
+            let raw = path.to_string_lossy();
+            if raw.split('/').any(|c| c == "..") { continue; }
+            let rel = norm_path(&path);
+            if rel.is_empty() { continue; }
+            let (parent, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
+            let hd = e.header();
+            let slice = || Kind::Slice(src.clone(), e.raw_file_position(), e.size());
+            if !name.starts_with(".wh.") && !hd.entry_type().is_symlink() && !wanted(&rel, prefixes) {
+                if matches!(hd.entry_type(), tar::EntryType::Regular | tar::EntryType::Continuous) {
+                    skipped.insert(rel, slice());
                 }
                 continue;
             }
-            let p = files.resolve(&parent, true)?;
+            let dir = Tree::Image(&files).resolve(parent, true)?;
             if name == ".wh..wh..opq" {
-                let kids: Vec<String> = files.names(&p).cloned().collect();
-                for k in kids {
-                    files.remove_tree(&if p.is_empty() { k } else { format!("{p}/{k}") });
-                }
-                if p.is_empty() {
-                    meta.clear();
-                } else {
-                    meta.retain(|k, _| !k.starts_with(&format!("{p}/")));
-                }
+                files.clear_children(&dir);
                 continue;
             }
             if let Some(n) = name.strip_prefix(".wh.") {
-                let t = if p.is_empty() { n.to_string() } else { format!("{p}/{n}") };
-                files.remove_tree(&t);
-                meta.retain(|k, _| !is_under(k, &t));
+                files.remove(&dir, n);
                 continue;
             }
-            let t = if p.is_empty() { name.to_string() } else { format!("{p}/{name}") };
-            let hd = e.header();
-            let m = Meta { uid: hd.uid()?, gid: hd.gid()?, mode: hd.mode()?, mtime: hd.mtime()? };
-            let node = match hd.entry_type() {
-                tar::EntryType::Directory => {
-                    if matches!(files.at.get(&t), Some(Node::Dir)) {
-                        meta.insert(t, m);
-                        continue;
-                    }
-                    Node::Dir
-                }
-                tar::EntryType::Regular | tar::EntryType::Continuous => Node::File(src.clone(), e.raw_file_position(), e.size(), m.mode & 0o111 != 0),
-                tar::EntryType::Symlink => Node::Link(e.link_name()?.context("symlink without target")?.into_owned()),
+            let meta = Meta { uid: hd.uid()?, gid: hd.gid()?, mode: hd.mode()?, mtime: hd.mtime()? };
+            let kind = match hd.entry_type() {
+                tar::EntryType::Directory => Kind::Dir,
+                tar::EntryType::Regular | tar::EntryType::Continuous => slice(),
+                tar::EntryType::Symlink => Kind::Link(e.link_name()?.context("symlink without target")?.into_owned()),
                 tar::EntryType::Link => {
-                    let target = e.link_name()?.context("hardlink without target")?.to_string_lossy().to_string();
-                    match files.at.get(&files.resolve(&target, false)?).or_else(|| skipped.get(&norm_path(Path::new(&target)))) {
-                        Some(n @ (Node::File(..) | Node::Link(_))) => n.clone(),
+                    let target = e.link_name()?.context("hardlink without target")?;
+                    let resolved = Tree::Image(&files).resolve(&target.to_string_lossy(), false)?;
+                    match files.at.get(&resolved).map(|(k, _)| k).or_else(|| skipped.get(&norm_path(&target))) {
+                        Some(k @ (Kind::Slice(..) | Kind::Link(_))) => k.clone(),
                         _ => continue,
                     }
                 }
                 _ => continue,
             };
-            files.remove_tree(&t);
-            files.put(&t, node);
-            meta.insert(t, m);
+            files.put(child(&dir, name), kind, meta);
         }
     }
-    Ok((meta, files))
-}
-
-/// COPY semantics: a directory source copies its contents, several sources (or a glob, or a trailing `/`)
-/// copy into the destination directory.
-#[allow(clippy::too_many_arguments)]
-fn copy_entries(root: &Path, files: Option<&Files>, meta: Option<&HashMap<String, Meta>>, ignore: Option<&Ignore>, sources: &[String], dest: &str,
-    chown: Option<(u64, u64)>, chmod: Option<u32>) -> Result<Vec<Entry>> {
-    let into_dir = dest.ends_with('/') || sources.len() > 1 || sources.iter().any(|s| is_glob(s));
-    let dest = dest.trim_matches('/').to_string();
-    let mut out = vec![];
-    let meta_of = |rel: &str, st: &Stat| -> Meta {
-        let mut x = match meta {
-            Some(map) => map.get(rel).copied().unwrap_or(Meta { mode: if st.dir { 0o755 } else { 0o644 }, ..Default::default() }),
-            None => Meta { uid: 0, gid: 0, mode: st.mode & 0o7777, mtime: st.mtime },
-        };
-        if let Some((u, g)) = chown {
-            (x.uid, x.gid) = (u, g);
-        }
-        if let Some(c) = chmod {
-            x.mode = c;
-        }
-        x
-    };
-    let skip = |rel: &str| ignore.is_some_and(|i| i.excluded(rel));
-    for src in sources {
-        let matches = glob(root, files, dockerfile::clean_src(src))?;
-        ensure!(!matches.is_empty(), "COPY source {src} not found");
-        for rel in matches {
-            if skip(&rel) {
-                continue;
-            }
-            // A source that is a symlink is followed, as BuildKit does: its target is copied under its name.
-            let src = match stat(root, files, &rel)?.kind {
-                Kind::Link(_) => match files {
-                    Some(f) => f.resolve(&rel, true)?,
-                    None => resolve(root, &rel, true)?,
-                },
-                _ => rel.clone(),
-            };
-            let st = stat(root, files, &src).with_context(|| format!("COPY source {rel}"))?;
-            if st.dir {
-                // The destination directory itself is not the source's: make_layer keeps it or creates it.
-                walk(root, files, &src, &dest, &mut out, &meta_of, &skip, ignore.is_some_and(|i| i.has_exceptions()))?;
-            } else {
-                let name = Path::new(&rel).file_name().context("source name")?.to_string_lossy().to_string();
-                let path = if into_dir { format!("{dest}/{name}").trim_start_matches('/').to_string() } else { dest.clone() };
-                let meta = meta_of(&src, &st);
-                let kind = match st.kind {
-                    Kind::Slice(p, off, len, x) if src != rel => Kind::Slice(Arc::new(p.as_ref().clone()), off, len, x),
-                    k => k,
-                };
-                out.push(Entry { path, meta, kind });
-            }
-        }
-    }
-    Ok(out)
-}
-
-struct Stat {
-    dir: bool,
-    /// permission bits on disk (only meaningful for a context file)
-    mode: u32,
-    /// for a file or symlink, what a COPY of it writes
-    kind: Kind,
-    /// neither a directory, file nor symlink (a socket, a device)
-    other: bool,
-    /// a context file's modification time, which BuildKit's COPY keeps (cargo, make and the like compare it)
-    mtime: u64,
-}
-
-fn stat(root: &Path, files: Option<&Files>, rel: &str) -> Result<Stat> {
-    if let Some(f) = files {
-        if rel.is_empty() {
-            return Ok(Stat { dir: true, mode: 0o755, kind: Kind::Dir, other: false, mtime: 0 });
-        }
-        let n = f.at.get(rel).with_context(|| format!("{rel} not found"))?;
-        return Ok(match n {
-            Node::Dir => Stat { dir: true, mode: 0o755, kind: Kind::Dir, other: false, mtime: 0 },
-            Node::File(p, off, len, x) => Stat { dir: false, mode: if *x { 0o755 } else { 0o644 }, kind: Kind::Slice(p.clone(), *off, *len, *x), other: false, mtime: 0 },
-            Node::Link(t) => Stat { dir: false, mode: 0o777, kind: Kind::Link(t.clone()), other: false, mtime: 0 },
-        });
-    }
-    let disk = root.join(rel);
-    let m = fs::symlink_metadata(&disk)?;
-    let kind = if m.file_type().is_symlink() { Kind::Link(fs::read_link(&disk)?) } else if m.is_dir() { Kind::Dir } else { Kind::File(disk) };
-    let mtime = std::os::unix::fs::MetadataExt::mtime(&m).max(0) as u64;
-    Ok(Stat { dir: m.is_dir(), mode: m.permissions().mode(), kind, other: !(m.is_dir() || m.is_file() || m.file_type().is_symlink()), mtime })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk(root: &Path, files: Option<&Files>, rel: &str, dest: &str, out: &mut Vec<Entry>, meta_of: &dyn Fn(&str, &Stat) -> Meta,
-    skip: &dyn Fn(&str) -> bool, descend_excluded: bool) -> Result<()> {
-    let mut names: Vec<String> = match files {
-        Some(f) => f.names(rel).cloned().collect(),
-        None => list_dir(&root.join(rel))?,
-    };
-    names.sort();
-    for n in names {
-        let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
-        let d = if dest.is_empty() { n.clone() } else { format!("{dest}/{n}") };
-        let st = stat(root, files, &r)?;
-        let excluded = skip(&r);
-        if st.dir {
-            if !excluded {
-                out.push(Entry { path: d.clone(), kind: Kind::Dir, meta: meta_of(&r, &st) });
-            }
-            if !excluded || descend_excluded {
-                walk(root, files, &r, &d, out, meta_of, skip, descend_excluded)?;
-            }
-        } else if !excluded && !st.other {
-            out.push(Entry { path: d, meta: meta_of(&r, &st), kind: st.kind });
-        }
-    }
-    Ok(())
+    Ok(files)
 }
 
 type StatKey = (u64, u64, i128, i128, u32);
@@ -1899,7 +1697,8 @@ fn list_dir(d: &Path) -> Result<Vec<String>> {
 /// Writes `CTX` back when this run added to it.
 fn save_ctx() {
     let Some(f) = node_cache("context-stat") else { return };
-    let mut g = CTX.lock().unwrap();
+    let Some(ctx) = std::sync::LazyLock::get(&CTX) else { return };
+    let mut g = ctx.lock().unwrap();
     if !g.dirty {
         return;
     }
@@ -1928,13 +1727,8 @@ fn save_ctx() {
 }
 
 /// Content key of context sources: names, modes and file contents, hashed in parallel.
-fn context_key(root: &Path, ignore: &Ignore, sources: &[String]) -> Result<String> {
-    entries_key(&copy_entries(root, None, None, Some(ignore), sources, "/k/", None, None)?)
-}
-
-/// What a layer of `entries` contains, without timestamps: equal keys mean interchangeable layers.
-fn entries_key(entries: &[Entry]) -> Result<String> {
-    let files: Vec<&Entry> = entries.iter().collect();
+fn context_key(tree: Tree<'_>, sources: &[String]) -> Result<String> {
+    let files = tree.copy_entries(sources, "/k/", None, None)?;
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut sums = vec![[0u8; 32]; files.len()];
     let chunk = files.len().div_ceil(n).max(1);
@@ -1944,20 +1738,8 @@ fn entries_key(entries: &[Entry]) -> Result<String> {
                 for (i, e) in f.iter().enumerate() {
                     o[i] = match &e.kind {
                         Kind::File(p) => context_digest(p)?,
-                        Kind::Slice(p, off, len, x) => {
-                            let mut h = Sha256::new();
-                            h.update(if *x { b"x" } else { b"f" });
-                            let mut r = SliceReader { f: Arc::new(File::open(p.as_ref())?), off: *off, end: off + len };
-                            let mut buf = vec![0u8; 1 << 16];
-                            loop {
-                                let n = r.read(&mut buf)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                h.update(&buf[..n]);
-                            }
-                            h.finalize().into()
-                        }
+                        Kind::Data(data) => Sha256::new_with_prefix(if e.meta.mode & 0o111 != 0 { b"x" } else { b"f" }).chain_update(data).finalize().into(),
+                        Kind::Slice(..) => unreachable!("a build context has no image layers"),
                         Kind::Link(t) => Sha256::digest(t.to_string_lossy().as_bytes()).into(),
                         Kind::Dir => [0; 32],
                     };
@@ -2029,6 +1811,7 @@ struct State {
     key: String,
 }
 
+#[derive(PartialEq, Eq, Hash)]
 enum Src {
     Context,
     Stage(usize),
@@ -2101,7 +1884,7 @@ struct B {
     o: Opts,
     globals: Vec<Instr>,
     stages: Vec<Stage>,
-    ignore: Ignore,
+    context: Files,
     args: BTreeMap<String, String>,
     host: String,
     cache: Ref,
@@ -2112,7 +1895,7 @@ struct B {
     images: Memo<State>,
     tops: Memo<(Bytes, String, String)>,
     published: Memo<String>,
-    rootfs: Memo<Arc<Rootfs>>,
+    rootfs: Memo<Arc<Files>>,
     uploads: Memo<std::result::Result<(), String>>,
     live: Option<crate::live::Live>,
     early_run: Option<Arc<tokio::sync::Semaphore>>,
@@ -2127,18 +1910,33 @@ struct B {
     t0: Instant,
 }
 
+fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, String, Bytes) {
+    let layers = layers.iter().map(|l| {
+        let mut d = json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size});
+        if key.is_some() {
+            d["annotations"] = json!({"imgbuild.diff_id": l.diff_id});
+            if let Some(dirs) = &l.dirs { d["annotations"]["imgbuild.dirs"] = json!(dirs_json(dirs)); }
+        }
+        d
+    }).collect();
+    oci_manifest(cfg, layers, key)
+}
+
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
     Blob { digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), dirs: Some(dirs) }
 }
 
-fn src_id(s: &Src) -> String {
-    match s {
-        Src::Stage(j) => format!("stage {j}"),
-        Src::Image(r) => format!("image {r}"),
-        Src::Context => String::new(),
-    }
+fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
+    let layers = manifest["layers"].as_array().context("layers")?;
+    ensure!(layers.len() == ids.len(), "image layer count does not match diff_ids");
+    layers.iter().zip(ids).map(|(l, id)| Ok(Blob {
+        digest: l["digest"].as_str().context("layer digest")?.into(),
+        diff_id: id.as_str().context("layer diff_id")?.into(),
+        size: l["size"].as_u64().unwrap_or(0),
+        media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
+        host: source.host.clone(), repo: source.repo.clone(), local: None, dirs: dirs_from(l),
+    })).collect()
 }
-
 /// The literal leading directories of a source path, before any glob.
 fn prefix(s: &str) -> String {
     s.split('/').filter(|c| !c.is_empty() && *c != ".").take_while(|c| !is_glob(c)).collect::<Vec<_>>().join("/")
@@ -2157,6 +1955,10 @@ fn sh(cmd: &mut Command) -> Result<String> {
 }
 
 impl B {
+    fn context(&self) -> Tree<'_> {
+        if self.o.context == Path::new("-") { Tree::Image(&self.context) }
+        else { Tree::Context(&self.o.context, &self.context.ignore) }
+    }
     fn log(&self, msg: impl AsRef<str>) {
         eprintln!("[{:>6.2}s] {}", self.t0.elapsed().as_secs_f64(), msg.as_ref());
     }
@@ -2193,7 +1995,7 @@ impl B {
             let reg = self.reg(&rf.host);
             let top = cell(&self.tops, r.to_string());
             let _s = crate::prof::span("image", || format!("{r} {platform}"));
-            let (body, ct, mut digest) = top.get_or_try_init(|| async {
+            let top = top.get_or_try_init(|| async {
                 // An image another job is still building (e.g. the assets image of the other CPU's job): the
                 // stages that do not need it go on meanwhile.
                 let wait = std::env::var("IMGBUILD_WAIT_FOR_IMAGES").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
@@ -2208,26 +2010,9 @@ impl B {
                 }
                 reg.manifest(&rf.repo, &rf.reference).await
             }).await?.clone();
-            let mut m: Value = serde_json::from_slice(&body)?;
-            if ct.contains("index") || ct.contains("manifest.list") || m["manifests"].is_array() {
-                let (os, arch) = platform.split_once('/').context("platform os/arch")?;
-                digest = m["manifests"].as_array().unwrap().iter()
-                    .find(|e| e["platform"]["os"] == os && e["platform"]["architecture"] == arch)
-                    .with_context(|| format!("{r} has no {platform} image"))?["digest"].as_str().context("digest")?.to_string();
-                m = serde_json::from_slice(&reg.manifest(&rf.repo, &digest).await?.0)?;
-            }
-            let cfg: Value = serde_json::from_slice(&reg.get_blob(&rf.repo, m["config"]["digest"].as_str().context("config")?).await?)?;
+            let (m, cfg, digest) = reg.platform(&rf.repo, platform, top).await?;
             let diff_ids = cfg["rootfs"]["diff_ids"].as_array().context("diff_ids")?;
-            let layers = m["layers"].as_array().context("layers")?.iter().zip(diff_ids).map(|(l, d)| Blob {
-                digest: l["digest"].as_str().unwrap_or_default().into(),
-                diff_id: d.as_str().unwrap_or_default().into(),
-                size: l["size"].as_u64().unwrap_or(0),
-                media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
-                host: rf.host.clone(),
-                repo: rf.repo.clone(),
-                local: None,
-                dirs: dirs_from(l),
-            }).collect();
+            let layers = remote_layers(&rf, &m, diff_ids)?;
             Ok::<_, anyhow::Error>(State { layers, cfg, key: h(&[FORMAT, "image", &digest]) })
         }).await.cloned()
     }
@@ -2417,11 +2202,10 @@ impl B {
                         }
                     }
                     if let Src::Context = src {
-                        let (root, ign, srcs) = (self.o.context.clone(), &self.ignore, list.clone());
                         let t = Instant::now();
-                        extra = tokio::task::block_in_place(|| context_key(&root, ign, &srcs))?;
+                        extra = tokio::task::block_in_place(|| context_key(self.context(), &list))?;
                         if std::env::var_os("IMGBUILD_TRACE").is_some() {
-                            eprintln!("  trace context {srcs:?}: {:.1}ms", t.elapsed().as_secs_f64() * 1e3);
+                            eprintln!("  trace context {list:?}: {:.1}ms", t.elapsed().as_secs_f64() * 1e3);
                         }
                     }
                     let flags = [from.as_ref().map(|f| format!("--from={f} ")), chown.as_ref().map(|(u, g)| if g.is_empty() { format!("--chown={u} ") } else { format!("--chown={u}:{g} ") }), chmod.map(|m| format!("--chmod={m:o} "))];
@@ -2501,18 +2285,13 @@ impl B {
                 (cfg, d)
             }
         };
-        let layers = m["layers"].as_array().context("layers")?.iter().zip(&diff_ids).map(|(l, d)| Blob {
-            digest: l["digest"].as_str().unwrap_or_default().into(),
-            diff_id: d.as_str().unwrap_or_default().into(),
-            size: l["size"].as_u64().unwrap_or(0),
-            media_type: l["mediaType"].as_str().unwrap_or_default().into(),
-            host: self.cache.host.clone(),
-            repo: self.cache.repo.clone(),
-            local: None,
-            dirs: dirs_from(l),
-        }).collect();
+        let layers = remote_layers(&self.cache, &m, &diff_ids)?;
         let key = m["annotations"]["imgbuild.key"].as_str().unwrap_or(key).to_string();
         Ok(Some(State { layers, cfg, key }))
+    }
+
+    async fn layer_files(self: &Arc<Self>, layers: &[Blob]) -> Result<Vec<PathBuf>> {
+        try_join_all(layers.iter().map(|b| self.blob_file(b))).await
     }
 
     async fn blob_file(self: &Arc<Self>, b: &Blob) -> Result<PathBuf> {
@@ -2536,8 +2315,12 @@ impl B {
 
     /// Puts the blob into host/repo once per run, however many images share it.
     async fn ensure_blob(self: &Arc<Self>, host: &str, repo: &str, b: &Blob) -> Result<()> {
-        let c = cell(&self.uploads, format!("{host}/{repo}@{}", b.digest));
-        c.get_or_init(|| async { self.upload_blob(host, repo, b).await.map_err(|e| format!("{e:#}")) }).await.clone().map_err(anyhow::Error::msg)
+        self.upload_once(host, repo, &b.digest, self.upload_blob(host, repo, b)).await
+    }
+
+    async fn upload_once(&self, host: &str, repo: &str, digest: &str, upload: impl Future<Output = Result<()>>) -> Result<()> {
+        let c = cell(&self.uploads, format!("{host}/{repo}@{digest}"));
+        c.get_or_init(|| async { upload.await.map_err(|e| format!("{e:#}")) }).await.clone().map_err(anyhow::Error::msg)
     }
 
     fn layer_timing(&self, op: &str, stage: Option<&str>, started: u128, layers: &[Blob], result: &str) {
@@ -2566,7 +2349,9 @@ impl B {
             crate::prof::note(&mut sp, "exists");
             return Ok(());
         }
-        let mut from = vec![];
+        let hint = node_cache("steps").map(|dir| dir.join(h(&["mount", host, self.cache_scope.as_deref().unwrap_or(""), &b.digest])));
+        let source = hint.as_ref().and_then(|p| fs::read_to_string(p).ok()).filter(|s| s != repo);
+        let mut from: Vec<_> = source.as_deref().into_iter().collect();
         if b.local.is_none() && b.host == host {
             from.push(b.repo.as_str());
         }
@@ -2578,7 +2363,7 @@ impl B {
         }
         for f in from {
             let started = unix_ms();
-            if reg.mount(repo, &b.digest, f).await? {
+            if reg.mount(repo, &b.digest, f).await.unwrap_or(false) {
                 if dest {
                     self.layer_timing("reuse", None, started, std::slice::from_ref(b), "mounted");
                 }
@@ -2605,8 +2390,9 @@ impl B {
         if dest {
             self.layer_timing("push", None, started, std::slice::from_ref(b), if pushed.is_ok() { "ok" } else { "error" });
         }
-        if log && pushed.is_ok() {
-            eprintln!("live upload: done {}", b.digest);
+        if pushed.is_ok() {
+            if let Some(path) = hint { put_bg(path, repo.as_bytes().to_vec()); }
+            if log { eprintln!("live upload: done {}", b.digest); }
         }
         if let Some(copy) = copy {
             // Pulls that started on the copy finish on it: let it end, the registry has the layer by now.
@@ -2633,17 +2419,10 @@ impl B {
         let cfg = with_diff_ids(&json!({"os":"linux", "architecture":arch_of(platform), "config":{}}), &layers);
         tokio::spawn(async move {
             let repo = &me.dest.repo;
-            let cb = Bytes::from(cfg.to_string());
-            let cd = sha(&cb);
-            let kind = "application/vnd.oci.image.manifest.v1+json";
-            let manifest = Bytes::from(json!({
-                "schemaVersion": 2, "mediaType": kind,
-                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": cb.len()},
-                "layers": layers.iter().map(|l| json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
-            }).to_string());
+            let (cb, cd, manifest) = image_bytes(&cfg, &layers, None);
             let announce = async {
                 live.blob_bytes(repo, &cd, cb).await?;
-                live.manifest(repo, &tag, kind, manifest).await?;
+                live.manifest(repo, &tag, MANIFEST, manifest).await?;
                 if std::env::var_os("IMGBUILD_LAYER_TIMING").is_some() {
                     eprintln!("layer-prefix {}", json!({
                         "repo": repo, "tag": tag, "unix_ms": unix_ms(),
@@ -2680,8 +2459,6 @@ impl B {
     /// With `progress` (a step number), logs each phase as `docker push` does.
     #[allow(clippy::too_many_arguments)]
     async fn push_image(self: &Arc<Self>, host: &str, repo: &str, layers: &[Blob], cfg: &Value, tag: Option<&str>, key: Option<&str>, progress: Option<usize>) -> Result<(Bytes, String)> {
-        // Registry round trips are slow, so layers from a registry are assumed to be in
-        // `repo` already; if one is not, the manifest is refused and every layer is checked before retrying.
         let ensure = |all: bool| {
             let jobs: Vec<_> = layers.iter().filter(|b| all || b.local.is_some()).cloned().map(|b| {
                 let (me, host, repo) = (self.clone(), host.to_string(), repo.to_string());
@@ -2690,52 +2467,43 @@ impl B {
             stream::iter(jobs).buffer_unordered(16).try_collect::<Vec<_>>()
         };
         let reg = self.reg(host);
-        let cb = Bytes::from(serde_json::to_vec(cfg)?);
-        let cd = sha(&cb);
-        let mut m = json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": cb.len()},
-            "layers": layers.iter().map(|l| {
-                let mut d = json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size});
-                if key.is_some() {
-                    d["annotations"] = json!({"imgbuild.diff_id": l.diff_id});
-                    if let Some(dirs) = &l.dirs {
-                        d["annotations"]["imgbuild.dirs"] = json!(dirs_json(dirs));
-                    }
-                }
-                d
-            }).collect::<Vec<_>>(),
-        });
-        if let Some(k) = key {
-            m["annotations"] = json!({"imgbuild.key": k});
-        }
-        let mb = Bytes::from(serde_json::to_vec(&m)?);
+        let (cb, cd, mb) = image_bytes(cfg, layers, key);
         let md = sha(&mb);
-        let mt = "application/vnd.oci.image.manifest.v1+json";
-        if key.is_none() && let Some(live) = &self.live {
-            // The layer digests are known before any layer is uploaded: a pull that starts now needs only the layers.
-            let announced = async {
+        // A previous PUT is only a hint: the registry validates the manifest again and may have collected blobs.
+        let published = node_cache("steps").filter(|_| key.is_none())
+            .map(|dir| dir.join(format!("published-{}", h(&[host, repo, &md]))));
+        let repeat = published.as_ref().is_some_and(|p| p.is_file());
+        let started = unix_ms();
+        let announce = async {
+            if key.is_none() && let Some(live) = &self.live {
                 live.blob_bytes(repo, &cd, cb.clone()).await?;
-                if let Some(tag) = tag {
-                    live.manifest(repo, tag, mt, mb.clone()).await?;
-                }
-                live.manifest(repo, &md, mt, mb.clone()).await
-            };
-            if let Err(e) = announced.await {
-                eprintln!("live: {e:#}");
+                let refs = tag.into_iter().chain([md.as_str()]);
+                try_join_all(refs.map(|r| live.manifest(repo, r, MANIFEST, mb.clone()))).await?;
             }
-        }
+            anyhow::Ok(())
+        };
+        let config = || self.upload_once(host, repo, &cd, async {
+            if key.is_some() || !reg.blob_exists(repo, &cd).await? {
+                reg.put_blob(repo, &cd, cb.clone()).await?;
+            }
+            Ok(())
+        });
         let t = Instant::now();
         let sp = crate::prof::span("push-layers", || format!("{repo}:{}", tag.unwrap_or("")));
-        tokio::try_join!(ensure(false), reg.put_blob(repo, &cd, cb.clone()))?;
+        let announce = async { if let Err(e) = announce.await { eprintln!("live: {e:#}"); } };
+        if repeat {
+            announce.await;
+        } else {
+            tokio::try_join!(config(), async { announce.await; ensure(key.is_none()).await })?;
+        }
         drop(sp);
         if let Some(id) = progress {
             eprintln!("#{id} pushing layers {:.1}s done", t.elapsed().as_secs_f64());
         }
         let t = Instant::now();
         let _s = crate::prof::span("push-manifest", || format!("{repo}:{}", tag.unwrap_or(&md)));
-        if reg.put_manifest(repo, tag.unwrap_or(&md), mt, mb.clone()).await.is_err() {
+        let put = || reg.put_manifest(repo, tag.unwrap_or(&md), MANIFEST, mb.clone());
+        if put().await.is_err() {
             // Tags are immutable: a concurrent build with the same step key, or an earlier run's part of this
             // image, got there first. What the tag holds is what an index may point to, not what was built here.
             if let Some(t) = tag
@@ -2743,44 +2511,34 @@ impl B {
                     let d = sha(&old);
                     return Ok((old, d));
                 }
-            ensure(true).await?;
-            reg.put_manifest(repo, tag.unwrap_or(&md), mt, mb.clone()).await?;
+            tokio::try_join!(config(), ensure(true))?;
+            put().await?;
+        } else if repeat && self.warm_platforms.is_none() {
+            for b in layers.iter().filter(|b| b.local.is_some()) {
+                self.layer_timing("reuse", None, started, std::slice::from_ref(b), "exists");
+            }
         }
+        if let Some(p) = published && !repeat { put_bg(p, vec![]); }
         if let Some(id) = progress {
             eprintln!("#{id} pushing manifest for {host}/{repo}:{} {:.1}s done", tag.unwrap_or(&md), t.elapsed().as_secs_f64());
         }
         Ok((mb, md))
     }
 
-    /// Keeps the state after a step for later builds. Each CPU's builds run on one node, so the node's cache
-    /// holds them: registry writes add latency, and the image's own layers are pushed once, at the
-    /// end. A RUN that starts from a state publishes it to the cache repository then, for docker to pull.
-    /// `record` off the critical path: nothing later in this build reads what it saves (the node cache is for
-    /// the next build), and on a busy disk its links and renames in the shared `steps/` and `blobs/` directories
-    /// queue behind other jobs' journal commits for seconds. `hold` (a step lock) is released once it is saved,
-    /// so another build waiting for this step still finds it; `build` waits for all of them before it removes
-    /// the scratch directory they link from.
-    async fn record_bg<T: Send + 'static>(self: &Arc<Self>, s: &State, lookup: &str, hold: T) -> Result<()> {
+    async fn record_bg(self: &Arc<Self>, s: &State, input: &str, lookup: Option<String>, lock: Option<File>) -> Result<()> {
+        let keys: Vec<_> = std::iter::once(input.to_string()).chain(lookup).collect();
         if node_cache("steps").is_none() {
-            return self.record(s, lookup).await;
+            try_join_all(keys.iter().map(|k| self.publish(s, k))).await?;
+        } else {
+            let s = s.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                let _span = crate::prof::span("record", || keys[0][..12].to_string());
+                save_local_step(&s, &keys)
+            });
+            RECORDING.lock().unwrap().push(task);
         }
-        let (me, s, lookup) = (self.clone(), s.clone(), lookup.to_string());
-        let h = tokio::spawn(async move {
-            let r = me.record(&s, &lookup).await;
-            drop(hold);
-            r
-        });
-        RECORDING.lock().unwrap().push(h);
         Ok(())
-    }
-
-    async fn record(self: &Arc<Self>, s: &State, lookup: &str) -> Result<()> {
-        if node_cache("steps").is_none() {
-            return self.publish(s, lookup).await.map(|_| ());
-        }
-        let (s, lookup) = (s.clone(), lookup.to_string());
-        let _s = crate::prof::span("record", || lookup[..12].to_string());
-        tokio::task::spawn_blocking(move || save_local_step(&s, &lookup)).await?
     }
 
     /// The state as `c-<lookup>` in the cache repository (pushed if missing).
@@ -2792,9 +2550,8 @@ impl B {
             if !self.reg(&self.cache.host).manifest_exists(&self.cache.repo, &tag).await? {
                 // Every layer's directories go into the manifest, so a later COPY onto this state never reads layers.
                 let mut layers = s.layers.clone();
-                for b in layers.iter_mut().filter(|b| b.dirs.is_none()) {
-                    b.dirs = Some(self.layer_dirs(b).await?);
-                }
+                let dirs = stream::iter(0..layers.len()).map(|i| self.layer_dirs(&layers[i])).buffered(4).try_collect::<Vec<_>>().await?;
+                for (b, d) in layers.iter_mut().zip(dirs) { b.dirs = Some(d); }
                 self.push_image(&self.cache.host, &self.cache.repo, &layers, &s.cfg, Some(&tag), Some(&s.key), None).await?;
             }
             Ok::<_, anyhow::Error>(format!("{}/{}:{tag}", self.cache.host, self.cache.repo))
@@ -2839,9 +2596,11 @@ impl B {
         let final_stage = idx == self.target;
         // Resume after the last expensive step whose input key is cached; steps before it, and the stages they
         // read, are not looked at.
-        let expensive: Vec<usize> = (0..plan.steps.len()).filter(|&i| !matches!(plan.steps[i].op, Op::Config | Op::Copy { src: Src::Context, .. })).collect();
-        let hits = try_join_all(expensive.iter().map(|&i| self.cache_get(&plan.steps[i].ikey))).await?;
-        let resume = expensive.iter().zip(hits).filter_map(|(&i, h)| h.map(|s| (i, s))).next_back();
+        let steps = &plan.steps;
+        let expensive = (0..steps.len()).rev().filter(|&i| !matches!(steps[i].op, Op::Config | Op::Copy { src: Src::Context, .. }));
+        let resume = stream::iter(expensive).map(|i| async move {
+            anyhow::Ok(self.cache_get(&steps[i].ikey).await?.map(|st| (i, st)))
+        }).buffered(16).try_filter_map(futures::future::ok).try_next().await?;
         let start = resume.as_ref().map_or(0, |(i, _)| i + 1);
         // Start the stages this one copies from now, so independent stages build in parallel.
         for s in &plan.steps[start..] {
@@ -2871,10 +2630,10 @@ impl B {
         if let Some(tp) = stream_platform {
             self.warm_prefix(tp, &state.layers, &[]);
         }
-        let mut wanted: HashMap<String, Vec<String>> = HashMap::new();
+        let mut wanted: HashMap<&Src, Vec<String>> = HashMap::new();
         for s in &plan.steps {
             if let Op::Copy { src: src @ (Src::Stage(_) | Src::Image(_)), sources, .. } = &s.op {
-                wanted.entry(src_id(src)).or_default().extend(sources.iter().map(|s| prefix(s)));
+                wanted.entry(src).or_default().extend(sources.iter().map(|s| prefix(s)));
             }
         }
         let n = plan.steps.len();
@@ -2887,60 +2646,70 @@ impl B {
         }
         // Context COPYs not built yet: a later cached step already holds their layers.
         let mut pending: Vec<(usize, &Step)> = vec![];
-        let cached_all = |pending: &mut Vec<(usize, &Step)>| pending.drain(..).for_each(|(i, s)| step_cached(&label, i, n, &s.text));
         for (i, s) in plan.steps.iter().enumerate().skip(start) {
-            match &s.op {
-                Op::Config => state.key = h(&[&state.key, sp, &s.text]),
+            let from = match &s.op {
+                Op::Config => {
+                    state.key = h(&[&state.key, sp, &s.text]);
+                    state.cfg = with_diff_ids(&s.cfg, &state.layers);
+                    continue;
+                }
                 Op::Copy { src: Src::Context, .. } => {
                     pending.push((i, s));
                     state.key = h(&[&state.key, sp, &s.text, &s.extra]);
+                    state.cfg = with_diff_ids(&s.cfg, &state.layers);
+                    continue;
                 }
-                Op::Copy { src, sources, dest, chown, chmod } => {
-                    let from = self.source(src, tp).await?;
-                    let lookup = h(&[&state.key, sp, &s.text, &from.key]);
-                    if let Some(c) = self.cache_get(&lookup).await? {
-                        state = c;
-                        cached_all(&mut pending);
-                        step_cached(&label, i, n, &s.text);
-                    } else {
-                        self.flush(&mut state, &mut pending, &label, n, delivery).await?;
-                        step_open(&label, i, n, &s.text);
-                        let started = unix_ms();
+                Op::Copy { src, .. } => Some(self.source(src, tp).await?),
+                Op::Run { .. } => None,
+            };
+            let lookup = match &from {
+                Some(src) => h(&[&state.key, sp, &s.text, &src.key]),
+                None => h(&[&state.key, sp, &s.text]),
+            };
+            let mut hit = self.cache_get(&lookup).await?;
+            let mut lock = None;
+            if hit.is_none() && from.is_none() && let Some(dir) = node_cache("locks") {
+                lock = Some(lock_run(&dir, &lookup, &label).await?);
+                hit = self.cache_get(&lookup).await?;
+            }
+            let built = hit.is_none();
+            if let Some(c) = hit {
+                state = c;
+                for (j, p) in pending.drain(..) { step_cached(&label, j, n, &p.text); }
+                step_cached(&label, i, n, &s.text);
+            } else {
+                self.flush(&mut state, &mut pending, &label, n, delivery).await?;
+                step_open(&label, i, n, &s.text);
+                let started = unix_ms();
+                let n0 = state.layers.len();
+                match (&s.op, from) {
+                    (Op::Run { argv, env, mounts, secrets, network }, None) => {
+                        let blobs = self.run(&state, &plan, s, &lookup, argv, env, mounts, secrets, network.as_deref(), &label, final_stage).await?;
+                        state.layers.extend(blobs);
+                        state.key = lookup.clone();
+                    }
+                    (Op::Copy { src, sources, dest, chown, chmod }, Some(from)) => {
                         let seed_key = h(&["copy-seed", &state.key, sp, &s.text]);
-                        let chown = self.ids(&state, chown.as_ref()).await?;
-                        let dest = &self.copy_dest(&state, dest).await?;
-                        let n0 = state.layers.len();
-                        let inc = match src {
-                            Src::Stage(_) => self.copy_incremental(&state, &from, &seed_key, sources, dest, chown, *chmod).await?,
-                            _ => None,
+                        let tc = Instant::now();
+                        let source = async {
+                            if matches!(src, Src::Image(_)) { self.materialize(&from, &wanted[src]).await.map(Some) }
+                            else { Ok(None) }
                         };
+                        let (chown, dest, fs) = tokio::try_join!(self.ids(&state, chown.as_ref()), self.copy_dest(&state, dest), source)?;
+                        let inc = if fs.is_none() {
+                            self.copy_incremental(&state, &from, &seed_key, sources, &dest, chown, *chmod).await?
+                        } else { None };
                         if let Some((out, added)) = inc {
                             step_done(&label, &format!(" (incremental, {:.1} MB)", added as f64 / 1e6));
                             state.layers.extend(out);
                         } else {
-                        let tc = Instant::now();
-                        let fs = self.materialize(&from, &wanted[&src_id(src)]).await?;
-                        let tm = tc.elapsed().as_secs_f64();
-                        let (sources, d, chmod) = (sources.clone(), dest.clone(), *chmod);
-                        let sp = crate::prof::span("copy-entries", || s.text.chars().take(60).collect());
-                        let e = tokio::task::spawn_blocking(move || copy_entries(&fs.dir, Some(&fs.files), Some(&fs.meta), None, &sources, &d, chown, chmod)).await??;
-                        drop(sp);
-                        let te = tc.elapsed().as_secs_f64();
-                        let split = std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-                        let bs = self.make_layer(&state, e, dest, chown, chmod, split, false).await?;
-                        if std::env::var_os("IMGBUILD_TRACE").is_some() {
-                            eprintln!("  trace COPY: materialize {tm:.2}s, entries {:.2}s, layer {:.2}s", te - tm, tc.elapsed().as_secs_f64() - te);
-                        }
-                        step_done(&label, &format!(" ({:.1} MB)", bs.iter().map(|b| b.size).sum::<u64>() as f64 / 1e6));
-                        state.layers.extend(bs);
-                        }
-                        if final_stage {
-                            self.layer_timing("build", Some(&label), started, &state.layers[n0..], "ok");
-                        }
-                        if let Some(tp) = stream_platform {
-                            self.warm_prefix(tp, &state.layers[..n0], &state.layers[n0..]);
-                        } else if final_stage && Some(i) != last_layer {
-                            self.upload_early(&state.layers[n0..]);
+                            let fs = match fs {
+                                Some(fs) => fs,
+                                None => self.materialize(&from, &wanted[src]).await?,
+                            };
+                            let bs = self.make_layer(&state, s, Tree::Image(&fs), &dest, chown, tc).await?;
+                            step_done(&label, &format!(" ({:.1} MB)", bs.iter().map(|b| b.size).sum::<u64>() as f64 / 1e6));
+                            state.layers.extend(bs);
                         }
                         // The layers' uncompressed digests are the content key: they cover every path, owner, mode and byte.
                         let ids: Vec<&str> = state.layers[n0..].iter().map(|b| b.diff_id.as_str()).collect();
@@ -2950,51 +2719,17 @@ impl B {
                             put_bg(d.join(&seed_key), v.to_string().into_bytes());
                         }
                         state.key = h(&[&state.key, sp, &s.text, &content]);
-                        state.cfg = with_diff_ids(&s.cfg, &state.layers);
-                        self.record_bg(&state, &lookup, ()).await?;
                     }
+                    _ => unreachable!(),
                 }
-                Op::Run { argv, env, mounts, secrets, network } => {
-                    let lookup = h(&[&state.key, sp, &s.text]);
-                    let mut hit = self.cache_get(&lookup).await?;
-                    let mut lock = None;
-                    if hit.is_none() {
-                        if let Some(dir) = node_cache("locks") {
-                            lock = Some(lock_run(&dir, &lookup, &label).await?);
-                        }
-                        hit = self.cache_get(&lookup).await?;
-                    }
-                    if let Some(c) = hit {
-                        state = c;
-                        cached_all(&mut pending);
-                        step_cached(&label, i, n, &s.text);
-                    } else {
-                        self.flush(&mut state, &mut pending, &label, n, delivery).await?;
-                        step_open(&label, i, n, &s.text);
-                        let started = unix_ms();
-                        let blobs = self.run(&state, &plan, s, &lookup, argv, env, mounts, secrets, network.as_deref(), &label, final_stage).await?;
-                        if final_stage {
-                            self.layer_timing("build", Some(&label), started, &blobs, "ok");
-                        }
-                        if let Some(tp) = stream_platform {
-                            self.warm_prefix(tp, &state.layers, &blobs);
-                        } else if final_stage && Some(i) != last_layer {
-                            self.upload_early(&blobs);
-                        }
-                        state.layers.extend(blobs);
-                        state.key = lookup.clone();
-                        state.cfg = with_diff_ids(&s.cfg, &state.layers);
-                        self.record_bg(&state, &lookup, lock).await?;
-                    }
+                if final_stage {
+                    self.layer_timing("build", Some(&label), started, &state.layers[n0..], "ok");
+                    if stream_platform.is_none() && Some(i) != last_layer { self.upload_early(&state.layers[n0..]); }
                 }
             }
             state.cfg = with_diff_ids(&s.cfg, &state.layers);
-            if !matches!(s.op, Op::Config | Op::Copy { src: Src::Context, .. }) {
-                if let Some(tp) = stream_platform {
-                    self.warm_prefix(tp, &state.layers, &[]);
-                }
-                self.record_bg(&state, &s.ikey, ()).await?;
-            }
+            if let Some(tp) = stream_platform { self.warm_prefix(tp, &state.layers, &[]); }
+            self.record_bg(&state, &s.ikey, built.then_some(lookup), lock).await?;
         }
         self.flush(&mut state, &mut pending, &label, n, delivery).await?;
         Ok(state)
@@ -3004,9 +2739,8 @@ impl B {
     async fn flush(self: &Arc<Self>, state: &mut State, pending: &mut Vec<(usize, &Step)>, label: &str, n: usize, (final_stage, stream_platform, last_layer): (bool, Option<&str>, Option<usize>)) -> Result<()> {
         for (i, s) in pending.drain(..) {
             step_open(label, i, n, &s.text);
-            let Op::Copy { sources, dest, chown, chmod, .. } = &s.op else { unreachable!() };
-            let chown = self.ids(state, chown.as_ref()).await?;
-            let dest = &self.copy_dest(state, dest).await?;
+            let Op::Copy { dest, chown, chmod, .. } = &s.op else { unreachable!() };
+            let (chown, dest) = tokio::try_join!(self.ids(state, chown.as_ref()), self.copy_dest(state, dest))?;
             // The same files copied to the same place make the same layer, whatever is below: kept on this
             // machine by content, so an unchanged COPY after a changed step is not read and packed again.
             let comps: Vec<&str> = dest.split('/').filter(|c| !c.is_empty()).collect();
@@ -3015,28 +2749,23 @@ impl B {
             let memo = format!("ctx-{}", h(&[FORMAT, "source mtimes", &s.text, &s.extra, &format!("{chown:?} {chmod:?} {} {CONTEXT_MTIME}", self.o.epoch), &serde_json::to_string(&anc_meta)?]));
             let started = unix_ms();
             let cached = local_step(&memo).and_then(|m| m.layers.into_iter().next());
-            let result = if cached.is_some() { "cached" } else { "ok" };
+            let hit = cached.is_some();
             let b = match cached {
                 Some(b) => b,
                 None => {
-                    let (root, sources, d, chmod) = (self.o.context.clone(), sources.clone(), dest.clone(), *chmod);
-                    let me = self.clone();
-                    let sp = crate::prof::span("copy-entries", || s.text.chars().take(60).collect());
-                    let e = tokio::task::spawn_blocking(move || copy_entries(&root, None, None, Some(&me.ignore), &sources, &d, chown, chmod)).await??;
-                    drop(sp);
-                    let b = self.make_layer(state, e, dest, chown, chmod, 0, true).await?.remove(0);
+                    let b = self.make_layer(state, s, self.context(), &dest, chown, Instant::now()).await?.remove(0);
                     let st = State { layers: vec![b.clone()], cfg: Value::Null, key: memo.clone() };
-                    self.record_bg(&st, &memo, ()).await?;
+                    self.record_bg(&st, &memo, None, None).await?;
                     b
                 }
             };
             step_done(label, &format!(" ({:.1} MB)", b.size as f64 / 1e6));
             if final_stage {
-                self.layer_timing("build", Some(label), started, std::slice::from_ref(&b), result);
+                self.layer_timing("build", Some(label), started, std::slice::from_ref(&b), if hit { "cached" } else { "ok" });
             }
             if let Some(platform) = stream_platform {
                 self.warm_prefix(platform, &state.layers, std::slice::from_ref(&b));
-            } else if final_stage {
+            } else if final_stage && !hit {
                 if self.early_run.is_none() {
                     let (me, bb) = (self.clone(), b.clone());
                     tokio::spawn(async move { me.ensure_blob(&me.dest.host, &me.dest.repo, &bb).await.ok() });
@@ -3058,20 +2787,13 @@ impl B {
 
     /// The metadata of directories `paths` in `state`, those it has.
     async fn dir_meta(self: &Arc<Self>, state: &State, paths: &[String]) -> Result<HashMap<String, Meta>> {
-        let mut found: HashMap<String, Meta> = HashMap::new();
-        for b in state.layers.iter().rev() {
-            if found.len() == paths.len() {
-                break;
-            }
-            let dirs = match &b.dirs {
-                Some(d) => d.clone(),
-                None => self.layer_dirs(b).await?,
-            };
+        let mut found = HashMap::new();
+        let mut layers = stream::iter((0..state.layers.len()).rev()).map(|i| self.layer_dirs(&state.layers[i])).buffered(4);
+        while found.len() < paths.len() && let Some(dirs) = layers.try_next().await? {
             for p in paths {
-                if !found.contains_key(p)
-                    && let Some(m) = dirs.get(p) {
-                        found.insert(p.clone(), *m);
-                    }
+                if !found.contains_key(p) && let Some(m) = dirs.get(p) {
+                    found.insert(p.clone(), *m);
+                }
             }
         }
         Ok(found)
@@ -3116,72 +2838,54 @@ impl B {
             }
             _ => None,
         };
-        let mut added_files = vec![];
-        for b in &added {
-            added_files.push(self.blob_file(b).await?);
-        }
+        // Only appended layers may change the copy. Retained layers must keep their order.
+        let retained = from.layers.iter().filter(|b| old_set.contains(b.digest.as_str())).map(|b| &b.digest);
+        if retained.ne(old.iter().filter(|d| new_set.contains(d.as_str()))) { return Ok(None); }
+        let tail = from.layers.iter().rev().take_while(|b| !old_set.contains(b.digest.as_str())).count();
+        let added_files = try_join_all(added.into_iter().map(|b| self.blob_file(b))).await?;
         let work = scratch(&self.o.work).join("layers");
         let _s = crate::prof::span("copy-delta", || format!("{} new layers", added_files.len()));
-        let r = tokio::task::spawn_blocking(move || -> Result<Option<Deltas>> {
-            let mut gone_touched = vec![];
-            for p in &gone {
-                gone_touched.push(!matches!(copy_delta(p, &prefixes, None, &work)?, Delta::Untouched));
+        let new = tokio::task::spawn_blocking(move || -> Result<Option<Vec<_>>> {
+            let (before, after) = added_files.split_at(added_files.len() - tail);
+            for p in gone.iter().chain(before) {
+                if !matches!(copy_delta(p, &prefixes, None, &work)?, Delta::Untouched) { return Ok(None); }
             }
             let mut out = vec![];
-            for f in &added_files {
-                out.push((f.to_string_lossy().into_owned(), copy_delta(f, &prefixes, map.as_ref(), &work)?));
+            for p in after {
+                match copy_delta(p, &prefixes, map.as_ref(), &work)? {
+                    Delta::Unsafe => return Ok(None),
+                    Delta::Untouched => {}
+                    Delta::Layer(l, dirs) => out.push((l, dirs)),
+                }
             }
-            Ok(Some((out, gone_touched)))
+            Ok(Some(out))
         }).await??;
-        let Some((deltas, gone_touched)) = r else { return Ok(None) };
-        if gone_touched.iter().any(|t| *t) || deltas.iter().any(|(_, d)| matches!(d, Delta::Unsafe)) {
-            return Ok(None);
-        }
-        // The layers that matter, in order, must be the earlier ones followed by the new touching ones.
-        let touched: std::collections::HashMap<&str, &Delta> = added.iter().zip(&deltas).map(|(b, (_, d))| (b.digest.as_str(), d)).collect();
-        let kept: Vec<&str> = from.layers.iter().map(|b| b.digest.as_str()).filter(|d| !matches!(touched.get(d), Some(Delta::Untouched))).collect();
-        let old_kept: Vec<&str> = old.iter().map(String::as_str).filter(|d| new_set.contains(d)).collect();
-        if !kept.starts_with(&old_kept) || kept[old_kept.len()..].iter().any(|d| !touched.contains_key(d)) {
-            return Ok(None);
-        }
-        let new: Vec<PathBuf> = kept[old_kept.len()..].iter().filter_map(|d| match touched.get(d) { Some(Delta::Layer(l, _)) => Some(l.path.clone()), _ => None }).collect();
-        let mut old_files = vec![];
-        for b in &old_out {
-            old_files.push(self.blob_file(b).await?);
-        }
-        let same = {
-            let _s = crate::prof::span("copy-same", || format!("{} deltas against {} layers", new.len(), old_files.len()));
-            tokio::task::spawn_blocking(move || new.iter().try_fold(true, |all, l| anyhow::Ok(all && redundant(l, &old_files)?))).await??
-        };
-        if same {
-            return Ok(Some((old_out, 0)));
-        }
-        let mut out = old_out;
-        let mut size = 0;
-        for d in &kept[old_kept.len()..] {
-            if let Some(Delta::Layer(l, dirs)) = touched.get(d) {
-                size += l.size;
-                out.push(local_blob(crate::layer::Layer { path: l.path.clone(), digest: l.digest.clone(), diff_id: l.diff_id.clone(), size: l.size }, dirs.clone()));
-            }
-        }
-        Ok(Some((out, size)))
+        let Some(new) = new else { return Ok(None) };
+        if new.is_empty() { return Ok(Some((old_out, 0))); }
+        let old_files = self.layer_files(&old_out).await?;
+        let _s = crate::prof::span("copy-same", || format!("{} deltas against {} layers", new.len(), old_files.len()));
+        let paths: Vec<_> = new.iter().map(|(l, _)| l.path.clone()).collect();
+        let same = tokio::task::spawn_blocking(move || paths.iter().try_fold(true, |all, l| anyhow::Ok(all && redundant(l, &old_files)?))).await??;
+        if same { return Ok(Some((old_out, 0))); }
+        let size = new.iter().map(|(l, _)| l.size).sum();
+        let added = new.into_iter().map(|(l, dirs)| local_blob(l, dirs));
+        Ok(Some((old_out.into_iter().chain(added).collect(), size)))
     }
 
     /// A layer of `entries`, preceded by their parent directories as they are in `state`: a layer without
     /// them gets them created as 0755 root by Docker, which in overlayfs hides e.g. /tmp's 1777.
     /// Missing directories (the destination and its parents) are created as BuildKit does: `--chown` owner
     /// (else root), `--chmod` mode (else 0755); existing ones are kept as they are.
-    #[allow(clippy::too_many_arguments)]
-    async fn make_layer(self: &Arc<Self>, state: &State, entries: Vec<Entry>, dest: &str, chown: Option<(u64, u64)>, chmod: Option<u32>, split: usize, ctx: bool) -> Result<Vec<Blob>> {
-        let have: std::collections::HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        // The destination counts too (an empty source directory still creates it), unless it is the copied file.
-        let dest = norm_path(Path::new(dest));
-        let mut parents: Vec<String> = entries.iter().map(|e| e.path.as_str()).chain((!dest.is_empty()).then_some(format!("{dest}/x")).as_deref()).flat_map(|p| {
-            let c: Vec<&str> = p.split('/').collect();
-            (1..c.len()).map(move |n| c[..n].join("/")).collect::<Vec<_>>()
-        }).filter(|p| !have.contains(p.as_str())).collect();
-        parents.sort();
-        parents.dedup();
+    async fn make_layer(self: &Arc<Self>, state: &State, step: &Step, tree: Tree<'_>, dest: &str, chown: Option<(u64, u64)>, tc: Instant) -> Result<Vec<Blob>> {
+        let Op::Copy { src, sources, chmod, .. } = &step.op else { unreachable!() };
+        let (ctx, chmod) = (matches!(src, Src::Context), *chmod);
+        let tm = tc.elapsed().as_secs_f64();
+        let sp = crate::prof::span("copy-entries", || step.text.chars().take(60).collect());
+        let entries = tokio::task::block_in_place(|| tree.copy_entries(sources, dest, chown, chmod))?;
+        drop(sp);
+        let te = tc.elapsed().as_secs_f64();
+        // An empty source directory still creates its destination.
+        let parents = missing_parents(&entries, &norm_path(Path::new(dest)));
         let found = self.dir_meta(state, &parents).await?;
         let epoch = self.o.epoch;
         // A missing working directory (or a parent of it) is what WORKDIR creates, owned by the user.
@@ -3211,20 +2915,20 @@ impl B {
         if ctx {
             for_context(&mut all);
         }
-        canonical(&mut all, epoch);
         let work = scratch(&self.o.work).join("layers");
         let mut sp = crate::prof::span("layer-write", || format!("{} entries", all.len()));
-        let groups = if all.len() >= 1500 { split_by_package(all, split) } else { vec![all] };
-        let mut out = vec![];
-        let mut size = 0;
-        for mut g in groups {
+        let groups = if !ctx && all.len() >= 1500 {
+            split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+        } else { vec![all] };
+        let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
-            let work = work.clone();
-            let (l, dirs) = tokio::task::spawn_blocking(move || anyhow::Ok((write_layer(&g, &work)?, dirs_of(&g)))).await??;
-            size += l.size;
-            out.push(local_blob(l, dirs));
-        }
+            Ok(local_blob(write_layer(&g, &work)?, dirs_of(&g)))
+        }).collect::<Result<_>>()).await??;
+        let size = out.iter().map(|b| b.size).sum::<u64>();
         crate::prof::note(&mut sp, &format!("{:.1} MB in {} layers", size as f64 / 1e6, out.len()));
+        if !ctx && std::env::var_os("IMGBUILD_TRACE").is_some() {
+            eprintln!("  trace COPY: materialize {tm:.2}s, entries {:.2}s, layer {:.2}s", te - tm, tc.elapsed().as_secs_f64() - te);
+        }
         Ok(out)
     }
 
@@ -3243,7 +2947,7 @@ impl B {
             }
         let fs = self.materialize(state, &["etc/passwd".into(), "etc/group".into()]).await?;
         let find = |file: &str, name: &str, col: usize| -> Result<u64> {
-            let t = fs.files.read(file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let t = fs.read(file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
             t.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f[0] == name && f.len() > col)
                 .and_then(|f| f[col].parse().ok()).with_context(|| format!("--chown: {name} is not in /{file}"))
         };
@@ -3256,6 +2960,7 @@ impl B {
     }
 
     async fn layer_dirs(self: &Arc<Self>, b: &Blob) -> Result<Dirs> {
+        if let Some(d) = &b.dirs { return Ok(d.clone()); }
         let c = cell(&self.dirs, b.digest.clone());
         c.get_or_try_init(|| async {
             let memo = node_cache("dirs").map(|d| d.join(b.digest.trim_start_matches("sha256:")));
@@ -3272,7 +2977,7 @@ impl B {
         }).await.cloned()
     }
 
-    async fn materialize(self: &Arc<Self>, from: &State, prefixes: &[String]) -> Result<Arc<Rootfs>> {
+    async fn materialize(self: &Arc<Self>, from: &State, prefixes: &[String]) -> Result<Arc<Files>> {
         let mut prefixes = prefixes.to_vec();
         prefixes.sort();
         prefixes.dedup();
@@ -3282,20 +2987,16 @@ impl B {
         let id = h(&[&from.key, &prefixes.join("\0")]);
         let c = cell(&self.rootfs, id.clone());
         c.get_or_try_init(|| async {
-            let files = try_join_all(from.layers.iter().cloned().map(|b| {
-                let me = self.clone();
-                async move { me.blob_file(&b).await }.boxed()
-            })).await?;
+            let files = self.layer_files(&from.layers).await?;
             let dir = scratch(&self.o.work).join("fs").join(&id[..16]);
-            let d = dir.clone();
             let t = Instant::now();
             let n = files.len();
             let _s = crate::prof::span("extract", || format!("{n} layers under {:?}", prefixes.iter().take(3).collect::<Vec<_>>()));
-            let (meta, files) = tokio::task::spawn_blocking(move || extract(&d, &files, &prefixes)).await??;
+            let files = tokio::task::spawn_blocking(move || extract(&dir, &files, &prefixes)).await??;
             if std::env::var_os("IMGBUILD_TRACE").is_some() {
                 eprintln!("  trace {:>6}ms extract {n} layers for {}", t.elapsed().as_millis(), &id[..12]);
             }
-            Ok::<_, anyhow::Error>(Arc::new(Rootfs { dir, meta, files }))
+            Ok::<_, anyhow::Error>(Arc::new(files))
         }).await.cloned()
     }
 
@@ -3389,17 +3090,48 @@ impl B {
         }
         opts.extend(["--entrypoint".into(), argv[0].clone()]);
         let targets: Vec<String> = mounts.iter().map(|(_, t)| t.trim_matches('/').to_string()).collect();
-        let lineage = if secrets.is_empty() { self.lineage(state, plan, step, argv) } else { None };
-        let seed_img = |l: &str| format!("imgbuild-seed:{}-{run_id}", &l[..16]);
+        let lineage = if secrets.is_empty() && node_cache("seeds").is_some() { self.lineage(state, plan, step, argv) } else { None };
+        let finish = |layers: Vec<Blob>, depth: u64| {
+            let Some(lin) = lineage.clone() else {
+                remove_container(daemon.as_deref(), &name);
+                return layers;
+            };
+            let (daemon, name, key) = (daemon.clone(), name.clone(), lookup.to_string());
+            let image = format!("imgbuild-seed:{}-{run_id}", &lin[..16]);
+            let pre = state.layers.len();
+            // Published layers have clamped mtimes; incremental overlays also contain changed inputs.
+            let snapshot = (!final_stage && depth == 0).then(|| {
+                let mut s = state.clone();
+                s.layers.extend_from_slice(&layers);
+                s.cfg = with_diff_ids(&step.cfg, &s.layers);
+                s
+            });
+            SEEDING.lock().unwrap().push(std::thread::spawn(move || {
+                let daemon = daemon.as_deref();
+                let loaded = snapshot.is_some_and(|s| {
+                    let _span = crate::prof::span("seed-load", || image.clone());
+                    matches!(import_state(&s, daemon, image.clone(), pre), Ok(Some(_)))
+                });
+                let commit = || {
+                    let _span = crate::prof::span("seed-commit", || image.clone());
+                    sh(docker_cache::command(daemon).args(["commit", "--change", &format!("LABEL {}", docker_cache::IMAGE_LABEL), &name, &image])).is_ok()
+                };
+                if loaded || commit() || commit() {
+                    save_seed(&lin, &image, &key, pre, depth, daemon);
+                }
+                remove_container(daemon, &name);
+            }));
+            layers
+        };
         if let Some(l) = &lineage {
             let record = || node_cache("seeds").and_then(|d| fs::read(d.join(l)).ok());
             // A seed replaced meanwhile (its image then removed) is tried again, as the new one.
             for _ in 0..2 {
                 let before = record();
-                match self.run_incremental(state, lookup, l, &seed_img(l), &name, &opts, argv, &targets, daemon.clone(), label, final_stage).await {
-                    Ok(Some(b)) => {
+                match self.run_incremental(state, l, &name, &opts, argv, &targets, daemon.clone(), label, final_stage).await {
+                    Ok(Some((b, depth))) => {
                         step_done(label, &format!(" (incremental, {:.1} MB)", b.last().map_or(0, |b| b.size) as f64 / 1e6));
-                        return Ok(b);
+                        return Ok(finish(b, depth));
                     }
                     Ok(None) if record() != before => continue,
                     Ok(None) => {}
@@ -3433,19 +3165,14 @@ impl B {
         let (label_c, t0, tmp_ref) = (label.to_string(), Instant::now(), tmp.clone());
         let reload = (state.clone(), img.clone());
         let work = scratch(&self.o.work).join("layers");
-        let seed = lineage.as_ref().map(|l| (l.clone(), seed_img(l), lookup.to_string()));
-        let pre = state.layers.len();
+        let (daemon, name) = (daemon.clone(), name.clone());
         let epoch = self.o.epoch;
         let out = tokio::task::spawn_blocking(move || -> Result<RunLayer> {
             let docker = || {
-                let mut c = Command::new("docker");
-                if let Some(h) = &daemon {
-                    c.env("DOCKER_HOST", h);
-                }
+                let mut c = docker_cache::command(daemon.as_deref());
                 c.envs(secret_env.iter().map(|(k, v)| (k, v)));
                 c
             };
-            let marker = format!(".{name}");
             let upper = upper_helper(&docker, daemon.as_deref());
             let status = if upper.is_some() {
                 let mut create = run.clone();
@@ -3465,9 +3192,7 @@ impl B {
                 if std::env::var_os("IMGBUILD_TRACE").is_some() {
                     eprintln!("  trace RUN: create (and pull) {:.2}s", t0.elapsed().as_secs_f64());
                 }
-                let mut cp = docker().args(["cp", "-", &format!("{name}:/")]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-                cp.stdin.take().unwrap().write_all(&marker_tar(&marker)?)?;
-                ensure!(cp.wait()?.success(), "docker cp into {name}");
+                copy_in(docker(), &name, &[], true)?;
                 drop(sp);
                 let mut c = docker();
                 c.args(["start", "--attach", &name]);
@@ -3485,24 +3210,9 @@ impl B {
             let ran = t0.elapsed().as_secs_f64();
             {
                 let _s = crate::prof::span("run-layer", || if upper.is_some() { "upper dir".into() } else { "container".into() });
-                let l = match &upper {
-                    Some(x) => layer_from_upper(&docker, x, &marker, &work, &targets, !final_stage, epoch)?,
-                    None => None,
-                };
-                let l = match l {
-                    Some(l) => Some(l),
-                    None => layer_from_container(&docker, &name, &work, &targets, true, !final_stage)?,
-                };
-                if let Some(l) = l {
-                    match &seed {
-                        Some((lin, simg, step)) => {
-                            let adopt = save_seed(lin, simg, step, pre, 0, daemon.as_deref());
-                            keep_seed(daemon.as_deref(), &format!("docker commit --change 'LABEL {}' {name} {simg} >/dev/null && ok=1; docker rm -f {name}; [ -n \"$ok\" ] && {adopt}", docker_cache::IMAGE_LABEL));
-                        }
-                        None => detach(daemon.as_deref(), &format!("docker rm -f {name}")),
-                    }
+                if let Some((l, dirs)) = run_layer(&docker, upper.as_ref(), &name, &work, &targets, true, final_stage.then_some(epoch))? {
                     used_image(daemon.as_deref(), &img);
-                    return Ok((Some(l), [ran, t0.elapsed().as_secs_f64() - ran, 0.0]));
+                    return Ok((Some(local_blob(l, dirs)), [ran, t0.elapsed().as_secs_f64() - ran, 0.0]));
                 }
             }
             sh(docker().args(["commit", &name, &tmp]))?;
@@ -3511,16 +3221,16 @@ impl B {
             // Both images stay in the daemon: the next RUN starts from their layers instead of pulling GBs again.
             used_image(daemon.as_deref(), &img);
             used_image(daemon.as_deref(), &tmp);
-            if let Some((lin, _, step)) = &seed {
-                keep_seed(daemon.as_deref(), &save_seed(lin, &tmp, step, pre, 0, daemon.as_deref()));
-            }
             sh(docker().args(["push", "--quiet", &tmp]))?;
             Ok((None, [ran, committed - ran, t0.elapsed().as_secs_f64() - committed]))
         }).await?;
         let (exported, [ran, commit, push]) = out?;
-        if let Some((l, dirs)) = exported {
+        if let Some(l) = exported {
             step_done(label, &format!(" (run {ran:.1}s, layer {commit:.1}s, {:.1} MB)", l.size as f64 / 1e6));
-            return Ok(vec![local_blob(l, dirs)]);
+            return Ok(finish(vec![l], 0));
+        }
+        if let Some(lin) = &lineage {
+            save_seed(lin, &tmp_ref, lookup, state.layers.len(), 0, docker_for(arch_of(&plan.platform)).as_deref());
         }
         step_done(label, &format!(" (run {ran:.1}s, commit {commit:.1}s, push {push:.1}s)"));
         let pushed = self.image(&tmp_ref, &plan.platform).await?;
@@ -3547,8 +3257,8 @@ impl B {
     /// that change; in the final stage, which gets pushed, they are merged into one. None when there is no
     /// usable seed.
     #[allow(clippy::too_many_arguments)]
-    async fn run_incremental(self: &Arc<Self>, state: &State, lookup: &str, lineage: &str, new_seed: &str, name: &str, opts: &[String],
-        argv: &[String], targets: &[String], daemon: Option<String>, label: &str, final_stage: bool) -> Result<Option<Vec<Blob>>> {
+    async fn run_incremental(self: &Arc<Self>, state: &State, lineage: &str, name: &str, opts: &[String],
+        argv: &[String], targets: &[String], daemon: Option<String>, label: &str, final_stage: bool) -> Result<Option<(Vec<Blob>, u64)>> {
         let skip = |why: String| {
             crate::prof::record("incr-skip", || format!("{label}: {why}"), Instant::now());
             Ok(None)
@@ -3571,16 +3281,10 @@ impl B {
             }
             return skip(format!("common layers {k}, changed {tail_bytes} bytes, depth {depth}"));
         }
-        let mut new_tail = vec![];
-        for b in &state.layers[k..] {
-            new_tail.push(self.blob_file(b).await?);
-        }
-        let mut old_tail = vec![];
-        for b in &old_pre[k..] {
-            old_tail.push(self.blob_file(b).await?);
-        }
-        let old_file = self.blob_file(&old_run[0]).await?;
-        let (label, name, work, targets, new_seed) = (label.to_string(), name.to_string(), scratch(&self.o.work).join("layers"), targets.to_vec(), new_seed.to_string());
+        let (new_tail, old_tail, old_file) = tokio::try_join!(
+            self.layer_files(&state.layers[k..]), self.layer_files(&old_pre[k..]), self.blob_file(&old_run[0])
+        )?;
+        let (label, name, work, targets) = (label.to_string(), name.to_string(), scratch(&self.o.work).join("layers"), targets.to_vec());
         // pnpm leaves packages no longer in the lock in node_modules/.pnpm for a week; a fresh install has none.
         let extra_env: Vec<String> = match argv.last().is_some_and(|c| c.contains("pnpm")) {
             true => ["npm_config_modules_cache_max_age=0", "pnpm_config_modules_cache_max_age=0"].iter().flat_map(|v| ["-e".to_string(), v.to_string()]).collect(),
@@ -3591,16 +3295,9 @@ impl B {
         create.extend(extra_env.iter().cloned());
         create.extend(["--pull".into(), "never".into(), image.clone()]);
         create.extend(argv[1..].iter().cloned());
-        let (lookup, lineage, n_pre) = (lookup.to_string(), lineage.to_string(), state.layers.len());
         let epoch = self.o.epoch;
         let out = tokio::task::spawn_blocking(move || -> Result<Option<(crate::layer::Layer, Dirs)>> {
-            let docker = || {
-                let mut c = Command::new("docker");
-                if let Some(h) = &daemon {
-                    c.env("DOCKER_HOST", h);
-                }
-                c
-            };
+            let docker = || docker_cache::command(daemon.as_deref());
             // Every file the seed's changed layers had is in this build's, so the copy leaves nothing stale.
             let names = |files: &[PathBuf]| -> Result<std::collections::BTreeSet<String>> {
                 let mut out = std::collections::BTreeSet::new();
@@ -3624,30 +3321,7 @@ impl B {
                 return Ok(None);
             }
             let t0 = Instant::now();
-            let marker = format!(".{name}");
             let upper = upper_helper(&docker, daemon.as_deref());
-            let copy_in = || -> Result<()> {
-                let mut cp = docker().args(["cp", "--archive", "-", &format!("{name}:/")]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
-                let mut b = tar::Builder::new(BufWriter::with_capacity(1 << 20, cp.stdin.take().unwrap()));
-                for f in &new_tail {
-                    for e in tar::Archive::new(open_layer(f)?).entries()? {
-                        let mut e = e?;
-                        let rel = e.path()?.to_string_lossy().into_owned();
-                        append_entry(&mut b, &mut e, &rel)?;
-                    }
-                }
-                if upper.is_some() {
-                    let mut hd = tar::Header::new_gnu();
-                    hd.set_mode(0o600);
-                    hd.set_size(0);
-                    b.append_data(&mut hd, &marker, io::empty())?;
-                }
-                b.into_inner()?.flush()?;
-                let o = cp.wait_with_output()?;
-                ensure!(o.status.success(), "docker cp into {name}: {}", String::from_utf8_lossy(&o.stderr).trim());
-                Ok(())
-            };
-            // The seed image exists only once its background commit is done (`save_seed`).
             let sp = crate::prof::span("incr-create", String::new);
             let created = docker().args(&create).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
             drop(sp);
@@ -3661,7 +3335,7 @@ impl B {
             let result = (|| -> Result<Option<(crate::layer::Layer, Dirs)>> {
                 {
                     let _s = crate::prof::span("incr-copy-in", String::new);
-                    copy_in()?;
+                    copy_in(docker(), &name, &new_tail, upper.is_some())?;
                 }
                 let copied = t0.elapsed().as_secs_f64();
                 let mut c = docker();
@@ -3672,14 +3346,7 @@ impl B {
                 ensure!(status.success(), "RUN failed ({status})");
                 let ran = t0.elapsed().as_secs_f64();
                 let sp = crate::prof::span("incr-layer", String::new);
-                let d = match &upper {
-                    Some(x) => layer_from_upper(&docker, x, &marker, &work, &targets, !final_stage, epoch)?,
-                    None => None,
-                };
-                let d = match d {
-                    Some(d) => Some(d),
-                    None => layer_from_container(&docker, &name, &work, &targets, false, !final_stage)?,
-                };
+                let d = run_layer(&docker, upper.as_ref(), &name, &work, &targets, false, final_stage.then_some(epoch))?;
                 drop(sp);
                 let Some((d, dirs)) = d else {
                     crate::prof::record("incr-skip", || format!("{label}: no layer read back"), Instant::now());
@@ -3700,18 +3367,12 @@ impl B {
                 let _ = fs::remove_file(&d.path);
                 Ok(merged)
             })();
-            match &result {
-                Ok(Some(_)) => {
-                    let adopt = save_seed(&lineage, &new_seed, &lookup, n_pre, depth + 1, daemon.as_deref());
-                    keep_seed(daemon.as_deref(), &format!("docker commit --change 'LABEL {}' {name} {new_seed} >/dev/null && ok=1; docker rm -f {name}; [ -n \"$ok\" ] && {adopt}", docker_cache::IMAGE_LABEL));
-                }
-                _ => detach(daemon.as_deref(), &format!("docker rm -f {name}")),
-            }
+            if !matches!(result, Ok(Some(_))) { remove_container(daemon.as_deref(), &name); }
             result
         }).await??;
         Ok(out.map(|(l, dirs)| {
             let new = local_blob(l, dirs);
-            if final_stage { vec![new] } else { old_run.iter().cloned().chain([new]).collect() }
+            (if final_stage { vec![new] } else { old_run.iter().cloned().chain([new]).collect() }, depth + 1)
         }))
     }
 }
@@ -3722,15 +3383,11 @@ pub async fn build(mut o: Opts) -> Result<String> {
         platforms.retain(|p| seen.insert(p.clone()));
     }
     // Absolute once: resolving a relative path calls getcwd, which costs ~100 µs on macOS, per context file.
-    o.context = std::path::absolute(&o.context)?;
+    if o.context != Path::new("-") { o.context = std::path::absolute(&o.context)?; }
     let work = o.work.clone();
     let snap = crate::prof::snap(&node_cache("").unwrap_or_else(|| work.clone()));
     // Off the critical path: pruning removes GBs (files, docker images), which takes minutes on a busy disk.
     let prune = tokio::task::spawn_blocking(prune_node_cache);
-    if let Some(d) = node_cache("tmp") {
-        let fsname = Command::new("stat").args(["-f", "-c", "%T"]).arg(&d).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        eprintln!("profile: scratch filesystem {fsname}");
-    }
     let r = build_in(o).await;
     drain_memos().await;
     let r = match (r, drain_records().await) {
@@ -3740,8 +3397,6 @@ pub async fn build(mut o: Opts) -> Result<String> {
     {
         let _s = crate::prof::span("finish", || "save context stat cache, remove scratch".into());
         tokio::task::spawn_blocking(save_ctx).await?;
-        // Extracted filesystems and built layers are only for this run (`record` keeps layers in the node cache).
-        remove_scratch(&scratch(&work));
     }
     {
         let _s = crate::prof::span("prune-wait", String::new);
@@ -3756,13 +3411,28 @@ pub async fn build(mut o: Opts) -> Result<String> {
             eprintln!("keeping the RUN results for the next build on this machine: {:.1}s{}", t.elapsed().as_secs_f64(), if done { "" } else { ", not finished" });
         }
     }
+    remove_scratch(&scratch(&work));
     crate::prof::report(&snap);
     r
 }
 
 async fn build_in(o: Opts) -> Result<String> {
     let t0 = Instant::now();
-    let text = fs::read_to_string(&o.dockerfile).with_context(|| o.dockerfile.display().to_string())?;
+    let archive = o.context == Path::new("-");
+    let mut context = if archive {
+        let _span = crate::prof::span("source-tar", String::new);
+        tokio::task::spawn_blocking(|| Files::context_tar(io::BufReader::with_capacity(1 << 20, io::stdin().lock()))).await??
+    } else { Files::default() };
+    let read = |p: &Path| -> Result<String> {
+        if archive {
+            ensure!(p.is_relative(), "Dockerfile must be relative to the context archive");
+            Ok(String::from_utf8(context.read(&p.to_string_lossy()).context("file not found in context archive")?)?)
+        } else { Ok(fs::read_to_string(p)?) }
+    };
+    let text = read(&o.dockerfile).with_context(|| o.dockerfile.display().to_string())?;
+    let fallback = if archive { PathBuf::from(".dockerignore") } else { o.context.join(".dockerignore") };
+    let patterns = read(Path::new(&format!("{}.dockerignore", o.dockerfile.display()))).or_else(|_| read(&fallback)).unwrap_or_default();
+    context.ignore = Ignore::parse(&patterns);
     let (globals, stages) = dockerfile::parse(&text)?;
     let target = dockerfile::target_index(&stages, o.target.as_deref())?;
     let dests: Vec<Ref> = o.dests.iter().map(|d| Ref::parse(d)).collect::<Result<_>>()?;
@@ -3788,7 +3458,7 @@ async fn build_in(o: Opts) -> Result<String> {
         .unwrap_or_default();
     let b = Arc::new(B {
         cache_scope, standalone_warmup_slots,
-        ignore: Ignore::load(&o.context, &o.dockerfile),
+        context,
         o, globals, stages, args, host, cache,
         regs: Default::default(), plans: Default::default(), states: Default::default(), images: Default::default(), tops: Default::default(),
         published: Default::default(), rootfs: Default::default(), uploads: Default::default(), live: crate::live::Live::from_env(&d0.host), dest: d0.clone(), target, dirs: Default::default(), blobs: Default::default(), docker: OnceCell::new(),
@@ -3797,10 +3467,14 @@ async fn build_in(o: Opts) -> Result<String> {
         binfmt: Default::default(), t0,
     });
     let platforms = b.o.platforms.clone();
-    // Resolve every image the Dockerfile names at once; planning would otherwise fetch them one by one.
+    let wait = std::env::var("IMGBUILD_WAIT_FOR_IMAGES").is_ok_and(|v| v != "0");
     for p in &platforms {
         let g = b.global_vars(p);
-        for st in &b.stages {
+        let mut todo = vec![target];
+        let mut seen = HashSet::new();
+        while let Some(i) = todo.pop() {
+            if !seen.insert(i) { continue; }
+            let st = &b.stages[i];
             let sp = st.platform.as_deref().map(|x| expand(x, &g)).unwrap_or_else(|| p.clone());
             let mut refs = vec![(expand(&st.from, &g), sp)];
             for ins in st.instrs.iter().filter(|i| i.cmd == "COPY" || i.cmd == "ADD") {
@@ -3809,36 +3483,16 @@ async fn build_in(o: Opts) -> Result<String> {
                 }
             }
             for (r, rp) in refs {
-                if r != "scratch" && dockerfile::find_stage(&b.stages, &r).is_none() {
+                if let Some(j) = dockerfile::find_stage(&b.stages, &r) {
+                    todo.push(j);
+                } else if r != "scratch" {
                     let b = b.clone();
                     tokio::spawn(async move { b.image(&r, &rp).await.ok() });
                 }
             }
-        }
-    }
-    // Waiting for an image (IMGBUILD_WAIT_FOR_IMAGES) holds up planning the stages that use it: start the
-    // others the target needs now, so they build meanwhile.
-    // ponytail: starts them even when the target turns out cached; only with the wait set.
-    if std::env::var("IMGBUILD_WAIT_FOR_IMAGES").is_ok_and(|v| v != "0") {
-        for p in &platforms {
-            let g = b.global_vars(p);
-            let (mut seen, mut todo) = (vec![false; b.stages.len()], vec![target]);
-            while let Some(i) = todo.pop() {
-                if std::mem::replace(&mut seen[i], true) {
-                    continue;
-                }
-                let st = &b.stages[i];
-                let mut refs = vec![expand(&st.from, &g)];
-                for ins in st.instrs.iter().filter(|i| i.cmd == "COPY" || i.cmd == "ADD") {
-                    if let Some((_, f)) = dockerfile::copy_flags(&ins.rest).0.into_iter().find(|(k, _)| k == "from") {
-                        refs.push(expand(&f, &g));
-                    }
-                }
-                todo.extend(refs.iter().filter_map(|r| dockerfile::find_stage(&b.stages, r)));
-            }
-            for j in (0..b.stages.len()).filter(|&j| seen[j] && j != target) {
+            if wait && i != target {
                 let (b, p) = (b.clone(), p.clone());
-                tokio::spawn(async move { b.state(j, &p).await.ok() });
+                tokio::spawn(async move { b.state(i, &p).await.ok() });
             }
         }
     }
@@ -3975,12 +3629,7 @@ fn stream(mut c: Command, label: &str) -> Result<std::process::ExitStatus> {
     Ok(status)
 }
 
-/// Runs a shell script of docker commands in the background, outliving this process: cleanup that the
-/// build does not wait for.
-/// Seed snapshots (`docker commit`, then `save_seed`'s rename) started in the background; `build` waits for
-/// them before it returns. A CI runner pod is deleted when its job ends, which killed them: after a whole
-/// RUN the seed was then never kept, and the next build ran the whole RUN again.
-static SEEDING: Mutex<Vec<std::process::Child>> = Mutex::new(Vec::new());
+static SEEDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
 static RECORDING: Mutex<Vec<tokio::task::JoinHandle<Result<()>>>> = Mutex::new(Vec::new());
 static MEMOS: Mutex<Vec<tokio::task::JoinHandle<Result<()>>>> = Mutex::new(Vec::new());
@@ -4018,18 +3667,16 @@ fn remove_scratch(dir: &Path) {
     }
 }
 
-fn keep_seed(daemon: Option<&str>, script: &str) {
-    if let Some(c) = spawn_detached(daemon, script) {
-        SEEDING.lock().unwrap().push(c);
-    }
+fn remove_container(daemon: Option<&str>, name: &str) {
+    use std::os::unix::process::CommandExt;
+    let _ = docker_cache::command(daemon).args(["rm", "-f", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
 }
-
 /// Waits up to `limit` for the seed snapshots; true when they all finished.
 fn wait_seeds(limit: std::time::Duration) -> bool {
     let t = Instant::now();
     let mut v = std::mem::take(&mut *SEEDING.lock().unwrap());
     while t.elapsed() < limit {
-        v.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        v.retain(|c| !c.is_finished());
         if v.is_empty() {
             return true;
         }
@@ -4038,42 +3685,13 @@ fn wait_seeds(limit: std::time::Duration) -> bool {
     false
 }
 
-fn detach(daemon: Option<&str>, script: &str) {
-    let _ = spawn_detached(daemon, script);
-}
-
-fn spawn_detached(daemon: Option<&str>, script: &str) -> Option<std::process::Child> {
-    use std::os::unix::process::CommandExt;
-    let mut c = Command::new("sh");
-    c.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-    if let Some(h) = daemon {
-        c.env("DOCKER_HOST", h);
-    }
-    c.spawn().ok()
-}
-
-/// Records docker image `image` as the result of RUN `lineage` on this machine, whose state is the local
-/// step `step`, of which the first `pre` layers are from before the RUN; `depth`: how many incremental runs
-/// are stacked on a whole one. Returns a shell command that makes it the seed, to run once the image exists:
-/// until then the previous seed stays in use.
-fn save_seed(lineage: &str, image: &str, step: &str, pre: usize, depth: u64, daemon: Option<&str>) -> String {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(d) = node_cache("seeds") else { return "true".into() };
+fn save_seed(lineage: &str, image: &str, step: &str, pre: usize, depth: u64, daemon: Option<&str>) {
+    let Some(d) = node_cache("seeds") else { return };
     used_image(daemon, image);
-    let t = d.join(format!(".pending-{}-{}-{lineage}", uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let ok = fs::create_dir_all(&d).and_then(|_| fs::write(&t, json!({"image": image, "step": step, "pre": pre, "depth": depth}).to_string()));
-    match ok {
-        Ok(()) => {
-            let f = sh_quote(&d.join(lineage).to_string_lossy());
-            let t = sh_quote(&t.to_string_lossy());
-            format!("mv {t} {f}")
-        }
-        Err(_) => "true".into(),
+    let data = json!({"image": image, "step": step, "pre": pre, "depth": depth});
+    if let Err(e) = fs::create_dir_all(&d).and_then(|_| put_file(&d.join(lineage), data.to_string().as_bytes())) {
+        eprintln!("saving seed {image}: {e}");
     }
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// A directory under IMGBUILD_CACHE_DIR, which outlives the run (the runner's node-local cache).
@@ -4089,7 +3707,7 @@ fn scratch(work: &Path) -> PathBuf {
 }
 
 /// A state kept by `record` in the node's cache: `steps/<key>` lists the layers, built ones are in `blobs/`.
-fn save_local_step(s: &State, key: &str) -> Result<()> {
+fn save_local_step(s: &State, keys: &[String]) -> Result<()> {
     let (Some(steps), Some(blobs)) = (node_cache("steps"), node_cache("blobs")) else { return Ok(()) };
     fs::create_dir_all(&steps)?;
     fs::create_dir_all(&blobs)?;
@@ -4126,10 +3744,8 @@ fn save_local_step(s: &State, key: &str) -> Result<()> {
         }
         layers.push(l);
     }
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let t = steps.join(format!(".tmp-{}-{}-{key}", uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    fs::write(&t, serde_json::to_vec(&json!({"key": s.key, "cfg": s.cfg, "layers": layers}))?)?;
-    fs::rename(&t, steps.join(key))?;
+    let data = serde_json::to_vec(&json!({"key": s.key, "cfg": s.cfg, "layers": layers}))?;
+    for key in keys { put_file(&steps.join(key), &data)?; }
     Ok(())
 }
 
@@ -4223,11 +3839,6 @@ fn docker_for(arch: &str) -> Option<String> {
     std::env::var(format!("IMGBUILD_DOCKER_{}", arch.to_uppercase())).ok().filter(|h| !h.is_empty())
 }
 
-/// Records that a docker image was used, for prune_node_cache.
-/// The state as an image in the daemon, without the registry. `docker load` unpacks the whole archive to
-/// disk before it looks at a layer (3.5 GB took 40 s), but accepts a missing file for a layer it has and names
-/// the first one it lacks; so the first archive holds no layer files, the second the files from that layer on
-/// that are on this machine (built here, or in the node cache). None when the daemon lacks a layer that is
 /// not here either; the registry has it.
 /// One unpack of this state into the shared dockerd. A miss `docker load`s every parent layer, and
 /// runners on one node all miss together, so N jobs write that layer N times.
@@ -4247,22 +3858,19 @@ fn lock_load(key: &str) -> Option<File> {
 fn load_state(s: &State, daemon: Option<&str>) -> Result<Option<String>> {
     let _lock = lock_load(&s.key);
     let tag = format!("imgbuild-state:{}", &s.key[..s.key.len().min(40)]);
-    let docker = || {
-        let mut c = Command::new("docker");
-        if let Some(h) = daemon {
-            c.env("DOCKER_HOST", h);
-        }
-        c
-    };
-    if docker().args(["image", "inspect", "--format", "-", &tag]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
+    if docker_cache::command(daemon).args(["image", "inspect", "--format", "-", &tag]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
         return Ok(Some(tag));
     }
+    import_state(s, daemon, tag, s.layers.len())
+}
+
+// Docker accepts omitted layers it already has and names the first missing file in its error.
+fn import_state(s: &State, daemon: Option<&str>, tag: String, mut from: usize) -> Result<Option<String>> {
     // Docker's prune age is the image's creation time. The build's reproducible timestamp is not its cache age.
     let mut cfg = s.cfg.clone();
     cfg["created"] = json!(crate::rfc3339(std::time::UNIX_EPOCH.elapsed()?.as_secs()));
     cfg["config"]["Labels"][docker_cache::LABEL_KEY] = json!("image");
     let blobs = node_cache("blobs");
-    let mut from = s.layers.len();
     loop {
         let files: Vec<Option<PathBuf>> = s.layers.iter().enumerate().map(|(i, b)| (i >= from).then(|| b.local.clone()
             .or_else(|| blobs.as_ref().map(|d| d.join(b.digest.trim_start_matches("sha256:"))).filter(|p| p.is_file()))).flatten()).collect();
@@ -4285,17 +3893,10 @@ fn load_state(s: &State, daemon: Option<&str>) -> Result<Option<String>> {
 /// Loads `cfg` as `tag` with the layer files given: None when loaded, docker's error when it lacks a
 /// layer left out.
 fn docker_load(daemon: Option<&str>, tag: &str, cfg: &Value, files: &[Option<PathBuf>]) -> Result<Option<String>> {
-    let docker = || {
-        let mut c = Command::new("docker");
-        if let Some(h) = daemon {
-            c.env("DOCKER_HOST", h);
-        }
-        c
-    };
     let names: Vec<String> = files.iter().enumerate().map(|(i, f)| format!("{}{i}.tar", if f.is_some() { "" } else { "absent/" })).collect();
     let manifest = serde_json::to_vec(&json!([{"Config": "config.json", "RepoTags": [tag], "Layers": names}]))?;
     let config = serde_json::to_vec(cfg)?;
-    let mut child = docker().args(["load", "--quiet"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let mut child = docker_cache::command(daemon).args(["load", "--quiet"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
     let written = (|| -> Result<()> {
         let mut t = tar::Builder::new(child.stdin.take().context("docker load stdin")?);
         for (name, data) in [("manifest.json", &manifest), ("config.json", &config)] {
@@ -4348,6 +3949,10 @@ const KEEP_STEPS: usize = 20000;
 /// ponytail: one process prunes while another may be about to use the image; `docker run --pull missing`
 /// then pulls it again. Limits are fixed; move them to flags if a node's disk calls for it.
 fn prune_node_cache() {
+    if let Some(d) = node_cache("tmp") {
+        let fsname = Command::new("stat").args(["-f", "-c", "%T"]).arg(&d).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        eprintln!("profile: scratch filesystem {fsname}");
+    }
     // ponytail: at most once a minute while the disk has room; listing the cache costs ~20 ms a time.
     let mark = node_cache("pruned");
     let recent = mark.as_ref().and_then(|m| fs::metadata(m).ok()?.modified().ok()?.elapsed().ok()).is_some_and(|a| a.as_secs() < 60);
@@ -4427,6 +4032,63 @@ fn prune_node_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_context_matches_directory_copy() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("imgbuild-context-{}", uniq()));
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/main"), b"run")?;
+        fs::set_permissions(root.join("src/main"), fs::Permissions::from_mode(0o755))?;
+        fs::write(root.join("src/.wh.file"), b"not a whiteout")?;
+        fs::write(root.join("src/skip"), b"ignored")?;
+        std::os::unix::fs::symlink("main", root.join("src/link"))?;
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.follow_symlinks(false);
+        tar.append_dir_all("src", root.join("src"))?;
+        let mut files = Files::context_tar(&tar.into_inner()?[..])?;
+        files.ignore = Ignore::parse("src/skip");
+        let archive = Tree::Image(&files);
+        let dir = Tree::Context(&root, &files.ignore);
+        let sources = ["src".into()];
+        assert_eq!(context_key(dir, &sources)?, context_key(archive, &sources)?);
+        let digest = |t: Tree<'_>| -> Result<String> {
+            let mut entries = t.copy_entries(&sources, "/app/", None, None)?;
+            assert_eq!(entries.len(), 3);
+            for_context(&mut entries);
+            Ok(write_layer(&entries, &root)?.digest)
+        };
+        assert_eq!(digest(dir)?, digest(archive)?);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cache_metadata_survives_a_manifest_round_trip_without_leaking_into_the_image() -> Result<()> {
+        let source = Ref::parse("localhost/test:latest")?;
+        let ids = [json!(sha(b"uncompressed"))];
+        let manifest = json!({"layers": [{
+            "digest": sha(b"compressed"), "size": 10, "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "annotations": {"imgbuild.dirs": r#"{"app":[1000,1000,493,1]}"#}
+        }]});
+        assert!(remote_layers(&source, &manifest, &[]).is_err());
+        let layers = remote_layers(&source, &manifest, &ids)?;
+        let cfg = json!({"rootfs": {"type": "layers", "diff_ids": ids}});
+        for key in [None, Some("step")] {
+            let (body, digest, bytes) = image_bytes(&cfg, &layers, key);
+            assert_eq!(digest, sha(&body));
+            let m: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(m["config"]["digest"], digest);
+            assert_eq!(m["layers"][0]["mediaType"], "application/vnd.oci.image.layer.v1.tar+gzip");
+            if let Some(key) = key {
+                assert_eq!(m["annotations"]["imgbuild.key"], key);
+                assert_eq!(m["layers"][0]["annotations"]["imgbuild.diff_id"], ids[0]);
+                assert_eq!(remote_layers(&source, &m, &ids)?[0].dirs.as_ref().unwrap()["app"].uid, 1000);
+            } else {
+                assert!(m.get("annotations").is_none() && m["layers"][0].get("annotations").is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn context_digest_sees_a_rewrite_with_the_same_size_and_mtime() {
@@ -4552,7 +4214,11 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let f = File::create(root.join("build.rs")).unwrap();
         f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)).unwrap();
-        let e = copy_entries(&root, None, None, None, &["build.rs".into()], "/src/", None, None).unwrap();
+        std::os::unix::fs::symlink("/../build.rs", root.join("alias")).unwrap();
+        let e = Tree::Context(&root, &Ignore(vec![])).copy_entries(&["*.rs".into(), "alias".into()], "/src/", None, None).unwrap();
+        assert_eq!(e[1].path, "src/alias");
+        assert!(matches!(&e[1].kind, Kind::File(path) if path == &root.join("build.rs")));
+        assert_eq!(missing_parents(&e, "src"), ["src"]);
         assert_eq!(e.iter().find(|e| e.path == "src/build.rs").map(|e| e.meta.mtime), Some(1_800_000_000));
         let _ = fs::remove_dir_all(&root);
     }
@@ -4585,6 +4251,10 @@ mod tests {
         assert!(!redundant(&mk("d5.tar", &[("v/.wh.a", "", 9)]), &old).unwrap());
         let hidden = vec![old[0].clone(), mk("o3.tar", &[("v/.wh.a", "", 3)])];
         assert!(!redundant(&mk("d6.tar", &[("v/a", "A", 9)]), &hidden).unwrap(), "a whited-out file is not in the copy");
+        let opaque = vec![old[0].clone(), mk("opaque.tar", &[("v/.wh..wh..opq", "", 4)])];
+        assert!(!redundant(&root.join("d6.tar"), &opaque).unwrap());
+        let sibling = vec![old[0].clone(), mk("sibling.tar", &[(".wh.v2", "", 4)])];
+        assert!(redundant(&root.join("d6.tar"), &sibling).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4660,11 +4330,11 @@ mod tests {
         b.append_link(&mut hd, "app/.venv/lib/x.py", "root/.cache/uv/x.py").unwrap();
         b.finish().unwrap();
         drop(b);
-        let (_, files) = extract(&root.join("fs"), std::slice::from_ref(&layer), &["app/.venv".into()]).unwrap();
+        let files = extract(&root.join("fs"), std::slice::from_ref(&layer), &["app/.venv".into()]).unwrap();
         assert_eq!(files.read("app/.venv/lib/x.py").unwrap(), b"abc");
         let sub = root.join("sub.tar");
         layer_subset(&layer, &["app/.venv".into()], &sub).unwrap();
-        let (_, files) = extract(&root.join("fs2"), &[sub], &[]).unwrap();
+        let files = extract(&root.join("fs2"), &[sub], &[]).unwrap();
         assert_eq!(files.read("app/.venv/lib/x.py").unwrap(), b"abc");
         let _ = fs::remove_dir_all(&root);
     }
@@ -4816,6 +4486,16 @@ mod tests {
             b.finish().unwrap();
             p
         };
+        let base = mk("base.tar", &[("a/nested/old", Some("x"), None), ("b/old", Some("x"), None), ("ab/keep", Some("y"), None)]);
+        let delta = mk("delta.tar", &[(".wh.a", Some(""), None), ("b/.wh..wh..opq", Some(""), None), ("b/new", Some("z"), None)]);
+        let (merged, _) = merge_layer(&base, &delta, &root.join("merged")).unwrap().unwrap();
+        for layers in [vec![base, delta], vec![merged.path]] {
+            let fs = extract(&root.join("deleted"), &layers, &[]).unwrap();
+            let entries = Tree::Image(&fs).copy_entries(&["/".into()], "/", None, None).unwrap();
+            assert_eq!(entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["ab", "ab/keep", "b", "b/new"]);
+            assert!(!fs.at.contains_key("a/nested/old"));
+            assert!(!fs.at.contains_key("b/old"));
+        }
         let l1 = mk("l1.tar", &[("usr", None, None), ("usr/lib", None, None), ("lib", None, Some("usr/lib")), ("usr/lib/a.so.1", Some("A"), None), ("usr/lib/gone", Some("x"), None), ("etc/x", Some("e"), None)]);
         let l2 = mk("l2.tar", &[("usr/lib/.wh.gone", Some(""), None), ("lib/b.so.1", Some("B"), None)]);
         let scanned = scan_dirs(&l1).unwrap();
@@ -4824,16 +4504,16 @@ mod tests {
         let back = dirs_from(&json!({"annotations": {"imgbuild.dirs": dirs_json(&d)}})).unwrap();
         assert_eq!((back["usr/lib"].mode, back["usr/lib"].uid), (0o755, 7));
         let fs_dir = root.join("fs");
-        let (meta, files) = extract(&fs_dir, &[l1, l2], &["usr".into(), "lib".into()]).unwrap();
+        let files = extract(&fs_dir, &[l1, l2], &["usr".into(), "lib".into()]).unwrap();
         assert!(!files.at.contains_key("usr/lib/gone"), "whiteout applied");
         assert!(!files.at.contains_key("etc/x"), "filtered by prefix");
         assert_eq!(files.read("usr/lib/b.so.1").unwrap(), b"B", "written through the /lib symlink");
-        assert_eq!(meta["usr/lib/a.so.1"].uid, 7);
-        let e = copy_entries(&fs_dir, Some(&files), Some(&meta), None, &["/lib/*.so.1".into()], "/opt/libs/", Some((1, 2)), None).unwrap();
+        assert_eq!(files.at["usr/lib/a.so.1"].1.uid, 7);
+        let e = Tree::Image(&files).copy_entries(&["/lib/*.so.1".into()], "/opt/libs/", Some((1, 2)), None).unwrap();
         let paths: Vec<&str> = e.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["opt/libs/a.so.1", "opt/libs/b.so.1"]);
         assert_eq!((e[0].meta.uid, e[0].meta.gid, e[0].meta.mode), (1, 2, 0o640));
-        let d = copy_entries(&fs_dir, Some(&files), Some(&meta), None, &["/usr/lib".into()], "/x", None, None).unwrap();
+        let d = Tree::Image(&files).copy_entries(&["/usr/lib".into()], "/x", None, None).unwrap();
         assert_eq!(d.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["x/a.so.1", "x/b.so.1"], "the destination directory is not the source's (BuildKit)");
         let l = write_layer(&d, &root.join("out")).unwrap();
         assert_eq!(l.digest, write_layer(&d, &root.join("out2")).unwrap().digest, "layers are reproducible");
