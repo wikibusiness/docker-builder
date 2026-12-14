@@ -27,7 +27,7 @@ cat > "$context/pnpm" <<'EOF'
 #!/bin/sh
 set -eu
 [ "$1" = install ]
-if [ -f /output/result ]; then echo reused-seed; else echo fresh-run; fi
+if [ -f /output/result ]; then echo "reused-seed $(cat /output/result)"; else echo fresh-run; fi
 mkdir -p /output
 cp /input /output/result
 EOF
@@ -42,18 +42,23 @@ for n in 1 2 3; do
     --platforms "linux/$arch" --dest "$image" --cache-repo "$IMGBUILD_CACHE_REPO" > "$log" 2>&1 \
     || { cat "$log"; exit 1; }
   expected=fresh-run
-  if [ "$n" = 2 ]; then expected=reused-seed; fi
+  if [ "$n" = 2 ]; then expected="reused-seed ${root##*/}-1"; fi
   grep -Eq "^#[0-9]+ [0-9.]+ $expected$" "$log" || { cat "$log"; exit 1; }
-  seed=$(jq -er .image "$IMGBUILD_CACHE_DIR"/seeds/*)
-  images+=("$seed" "$image")
-  docker run --rm --pull never --entrypoint /bin/sh "$seed" -ec '
-    test "$(cat /output/result)" = "$1"
-    set -- /.imgbuild-*
-    test ! -e "$1"
-  ' sh "$value"
-  if [ -n "$(docker ps -aq --filter "ancestor=$seed")" ]; then
-    echo "imgbuild left a container holding seed image $seed" >&2
-    exit 1
+  images+=("$image")
+  if [ "${IMGBUILD_LAZY_SEEDS:-0}" = 1 ] && [ "$n" != 2 ]; then
+    jq -e '.image == null and .depth == 0' "$IMGBUILD_CACHE_DIR"/seeds/* >/dev/null
+  else
+    seed=$(jq -er .image "$IMGBUILD_CACHE_DIR"/seeds/*)
+    images+=("$seed")
+    docker run --rm --pull never --entrypoint /bin/sh "$seed" -ec '
+      test "$(cat /output/result)" = "$1"
+      set -- /.imgbuild-*
+      test ! -e "$1"
+    ' sh "$value"
+    if [ -n "$(docker ps -aq --filter "ancestor=$seed")" ]; then
+      echo "imgbuild left a container holding seed image $seed" >&2
+      exit 1
+    fi
   fi
   docker pull -q "$image" >/dev/null
   container=$(docker create "$image" /unused)

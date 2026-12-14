@@ -28,6 +28,7 @@ jobs:
       - run: cargo +stable build --locked
       - run: |
           bash tests/incremental.sh
+          IMGBUILD_LAZY_SEEDS=1 bash tests/incremental.sh
           bash tests/duplicate-platforms.sh
           bash tests/cache-scope.sh
         env:

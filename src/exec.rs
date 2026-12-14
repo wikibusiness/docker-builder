@@ -3100,7 +3100,13 @@ impl B {
             let image = format!("imgbuild-seed:{}-{run_id}", &lin[..16]);
             let pre = state.layers.len();
             // Published layers have clamped mtimes; incremental overlays also contain changed inputs.
-            let snapshot = (!final_stage && depth == 0).then(|| {
+            let whole = !final_stage && depth == 0;
+            if whole && std::env::var("IMGBUILD_LAZY_SEEDS").as_deref() == Ok("1") {
+                save_seed(&lin, None, &key, pre, depth, daemon.as_deref());
+                remove_container(daemon.as_deref(), &name);
+                return layers;
+            }
+            let snapshot = whole.then(|| {
                 let mut s = state.clone();
                 s.layers.extend_from_slice(&layers);
                 s.cfg = with_diff_ids(&step.cfg, &s.layers);
@@ -3117,7 +3123,7 @@ impl B {
                     sh(docker_cache::command(daemon).args(["commit", "--change", &format!("LABEL {}", docker_cache::IMAGE_LABEL), &name, &image])).is_ok()
                 };
                 if loaded || commit() || commit() {
-                    save_seed(&lin, &image, &key, pre, depth, daemon);
+                    save_seed(&lin, Some(&image), &key, pre, depth, daemon);
                 }
                 remove_container(daemon, &name);
             }));
@@ -3230,7 +3236,7 @@ impl B {
             return Ok(finish(vec![l], 0));
         }
         if let Some(lin) = &lineage {
-            save_seed(lin, &tmp_ref, lookup, state.layers.len(), 0, docker_for(arch_of(&plan.platform)).as_deref());
+            save_seed(lin, Some(&tmp_ref), lookup, state.layers.len(), 0, docker_for(arch_of(&plan.platform)).as_deref());
         }
         step_done(label, &format!(" (run {ran:.1}s, commit {commit:.1}s, push {push:.1}s)"));
         let pushed = self.image(&tmp_ref, &plan.platform).await?;
@@ -3264,7 +3270,7 @@ impl B {
             Ok(None)
         };
         let Some(seed) = node_cache("seeds").and_then(|d| fs::read(d.join(lineage)).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return skip(format!("no seed {}", &lineage[..12])) };
-        let (Some(image), Some(depth)) = (seed["image"].as_str().map(String::from), seed["depth"].as_u64()) else { return skip("seed record without image".into()) };
+        let Some(depth) = seed["depth"].as_u64() else { return skip("seed record without depth".into()) };
         let Some(old) = seed["step"].as_str().and_then(local_step) else { return skip(format!("the seed's step {} is gone from the node cache", seed["step"].as_str().unwrap_or("?").chars().take(12).collect::<String>())) };
         let pre = seed["pre"].as_u64().map_or(old.layers.len().saturating_sub(1), |p| p as usize);
         if pre == 0 || pre >= old.layers.len() || (final_stage && old.layers.len() - pre != 1) {
@@ -3293,8 +3299,9 @@ impl B {
         let mut create = vec!["create".to_string()];
         create.extend(opts.iter().cloned());
         create.extend(extra_env.iter().cloned());
-        create.extend(["--pull".into(), "never".into(), image.clone()]);
-        create.extend(argv[1..].iter().cloned());
+        create.extend(["--pull".into(), "never".into()]);
+        let args = argv[1..].to_vec();
+        let snapshot = (depth == 0 && seed.get("image") == Some(&Value::Null)).then(|| old.clone());
         let epoch = self.o.epoch;
         let out = tokio::task::spawn_blocking(move || -> Result<Option<(crate::layer::Layer, Dirs)>> {
             let docker = || docker_cache::command(daemon.as_deref());
@@ -3323,7 +3330,16 @@ impl B {
             let t0 = Instant::now();
             let upper = upper_helper(&docker, daemon.as_deref());
             let sp = crate::prof::span("incr-create", String::new);
-            let created = docker().args(&create).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
+            let image = if let Some(mut s) = snapshot {
+                // A step key can produce different bytes on a rebuild. Only reuse the exact snapshot.
+                s.key = h(&[&s.key, &s.cfg["rootfs"].to_string()]);
+                let Some(tag) = load_state(&s, daemon.as_deref())? else { return Ok(None) };
+                used_image(daemon.as_deref(), &tag);
+                tag
+            } else {
+                seed["image"].as_str().context("missing seed image")?.to_owned()
+            };
+            let created = docker().args(&create).arg(&image).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success();
             drop(sp);
             if !created {
                 if trace {
@@ -3685,12 +3701,12 @@ fn wait_seeds(limit: std::time::Duration) -> bool {
     false
 }
 
-fn save_seed(lineage: &str, image: &str, step: &str, pre: usize, depth: u64, daemon: Option<&str>) {
+fn save_seed(lineage: &str, image: Option<&str>, step: &str, pre: usize, depth: u64, daemon: Option<&str>) {
     let Some(d) = node_cache("seeds") else { return };
-    used_image(daemon, image);
+    if let Some(image) = image { used_image(daemon, image); }
     let data = json!({"image": image, "step": step, "pre": pre, "depth": depth});
     if let Err(e) = fs::create_dir_all(&d).and_then(|_| put_file(&d.join(lineage), data.to_string().as_bytes())) {
-        eprintln!("saving seed {image}: {e}");
+        eprintln!("saving seed {lineage}: {e}");
     }
 }
 

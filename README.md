@@ -47,6 +47,8 @@ The destination registry stays the source of truth. Live copy failures are logge
 
 ## Cache scope
 
+With a persistent `IMGBUILD_CACHE_DIR`, set `IMGBUILD_LAZY_SEEDS=1` to defer importing a whole intermediate RUN's output into Docker until a later incremental build needs it. This saves work when the inputs rarely change, but the first incremental update may take longer. Final-stage and incremental RUNs still retain Docker snapshots. A missing snapshot falls back to a full RUN.
+
 On a shared builder, set `IMGBUILD_CACHE_SCOPE` in the trusted job launcher before `imgbuild build` to keep Dockerfile cache mounts, step results and incremental seeds distinct. Include the trust domain, toolchain and build target in the scope, and keep it stable across builds that should reuse cache. Do not take it from Dockerfile arguments or other job-controlled input. Unset preserves existing cache names and keys. This does not isolate daemon or registry access; jobs must not have access to either control plane.
 
 ## Releases
