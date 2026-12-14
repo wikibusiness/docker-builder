@@ -14,6 +14,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2; if [ -f "${log:-}" ]; then cat "$log" >&2; fi' ERR
 mkdir -p "$context" "$IMGBUILD_CACHE_DIR"
 cat > "$context/Dockerfile" <<'EOF'
 FROM busybox:latest AS build
@@ -51,9 +52,10 @@ for n in 1 2 3; do
     seed=$(jq -er .image "$IMGBUILD_CACHE_DIR"/seeds/*)
     images+=("$seed")
     docker run --rm --pull never --entrypoint /bin/sh "$seed" -ec '
-      test "$(cat /output/result)" = "$1"
+      actual=$(cat /output/result)
+      test "$actual" = "$1" || { echo "seed contains $actual, expected $1" >&2; exit 1; }
       set -- /.imgbuild-*
-      test ! -e "$1"
+      test ! -e "$1" || { echo "seed contains $1" >&2; exit 1; }
     ' sh "$value"
     if [ -n "$(docker ps -aq --filter "ancestor=$seed")" ]; then
       echo "imgbuild left a container holding seed image $seed" >&2
