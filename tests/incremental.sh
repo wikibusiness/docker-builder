@@ -46,7 +46,11 @@ for n in 1 2 3; do
   grep -Eq "^#[0-9]+ [0-9.]+ $expected$" "$log" || { cat "$log"; exit 1; }
   seed=$(jq -er .image "$IMGBUILD_CACHE_DIR"/seeds/*)
   images+=("$seed" "$image")
-  docker image inspect "$seed" >/dev/null
+  docker run --rm --pull never --entrypoint /bin/sh "$seed" -ec '
+    test "$(cat /output/result)" = "$1"
+    set -- /.imgbuild-*
+    test ! -e "$1"
+  ' sh "$value"
   if [ -n "$(docker ps -aq --filter "ancestor=$seed")" ]; then
     echo "imgbuild left a container holding seed image $seed" >&2
     exit 1

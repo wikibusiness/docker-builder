@@ -32,7 +32,7 @@ enum Cli {
         /// Dockerfile target (default: the last stage)
         #[arg(long)]
         target: Option<String>,
-        /// Build context of the Dockerfile
+        /// Build context directory, or - for an uncompressed git archive on stdin with a relative Dockerfile path
         #[arg(long, default_value = ".")]
         context: PathBuf,
         /// `K=V`; repeatable
@@ -152,15 +152,19 @@ pub fn rfc3339(epoch: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
-fn oci_layer_type(t: &str) -> String {
-    match t {
-        "application/vnd.docker.image.rootfs.diff.tar.gzip" => "application/vnd.oci.image.layer.v1.tar+gzip",
-        "application/vnd.docker.image.rootfs.diff.tar.zstd" => "application/vnd.oci.image.layer.v1.tar+zstd",
-        t => t,
-    }
-    .to_string()
-}
+const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+fn oci_manifest(cfg: &Value, layers: Vec<Value>, key: Option<&str>) -> (Bytes, String, Bytes) {
+    let cb = Bytes::from(cfg.to_string());
+    let cd = sha(&cb);
+    let mut m = json!({
+        "schemaVersion": 2, "mediaType": MANIFEST,
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": cb.len()},
+        "layers": layers,
+    });
+    if let Some(key) = key { m["annotations"] = json!({"imgbuild.key": key}); }
+    (cb, cd, Bytes::from(m.to_string()))
+}
 fn sha(b: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(b)))
 }
@@ -183,7 +187,7 @@ async fn ensure_blob(ctx: &Ctx, digest: &str, src: Option<(&Reg, &str)>, file: O
         let data = sreg.get_blob(srepo, digest).await?;
         ctx.dest.put_blob(&ctx.dest_repo, digest, data).await?;
     } else if let Some(f) = file {
-        ctx.dest.put_blob(&ctx.dest_repo, digest, Bytes::from(tokio::fs::read(f).await?)).await?;
+        ctx.dest.put_blob_file(&ctx.dest_repo, digest, f).await?;
     }
     Ok(true)
 }
@@ -197,22 +201,12 @@ async fn prep_platform(ctx: &Ctx, platform: &str, t0: Instant) -> Result<Prep> {
     let lap = |what: &str| eprintln!("  {platform}: {what} [{:.2}s]", t0.elapsed().as_secs_f64());
     let base = Ref::parse(ctx.spec.base_for(platform))?;
     let breg = Reg::new(&base.host);
-    let (body, ct, _) = breg.manifest(&base.repo, &base.reference).await?;
-    let mut m: Value = serde_json::from_slice(&body)?;
-    if ct.contains("index") || ct.contains("manifest.list") {
-        let (os, arch) = platform.split_once('/').context("platform os/arch")?;
-        let d = m["manifests"].as_array().context("manifests")?.iter()
-            .find(|e| e["platform"]["os"] == os && e["platform"]["architecture"] == arch)
-            .with_context(|| format!("base has no {platform}"))?["digest"].as_str().unwrap().to_string();
-        let (b, _, _) = breg.manifest(&base.repo, &d).await?;
-        m = serde_json::from_slice(&b)?;
-    }
+    let top = breg.manifest(&base.repo, &base.reference).await?;
+    let (m, cfg, _) = breg.platform(&base.repo, platform, top).await?;
     lap("base manifest");
-    let cfg_digest = m["config"]["digest"].as_str().context("config digest")?;
-    let cfg: Value = serde_json::from_slice(&breg.get_blob(&base.repo, cfg_digest).await?)?;
 
     let layers: Vec<Value> = m["layers"].as_array().context("layers")?.iter()
-        .map(|l| json!({"mediaType": oci_layer_type(l["mediaType"].as_str().unwrap()), "digest": l["digest"], "size": l["size"]}))
+        .map(|l| json!({"mediaType": exec::oci_layer_type(l["mediaType"].as_str().unwrap_or_default()), "digest": l["digest"], "size": l["size"]}))
         .collect();
 
     let same = breg.host == ctx.dest.host && base.repo == ctx.dest_repo;
@@ -273,19 +267,11 @@ async fn finish_platform(ctx: &Ctx, platform: &str, prep: Prep, early: &[Built],
         for p in &c.expose { o["ExposedPorts"][format!("{p}/tcp")] = json!({}); }
         for (k, v) in &c.labels { o["Labels"][k] = json!(v); }
     }
-    let cfg_bytes = Bytes::from(serde_json::to_vec(&cfg)?);
-    let cfg_digest = sha(&cfg_bytes);
-    ctx.dest.put_blob(&ctx.dest_repo, &cfg_digest, cfg_bytes.clone()).await?;
-    let manifest = json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_bytes.len()},
-        "layers": layers,
-    });
-    let mb = Bytes::from(serde_json::to_vec(&manifest)?);
+    let (cfg_bytes, cfg_digest, mb) = oci_manifest(&cfg, layers, None);
+    ctx.dest.put_blob(&ctx.dest_repo, &cfg_digest, cfg_bytes).await?;
     let md = sha(&mb);
     lap("config");
-    let desc = json!({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": md, "size": mb.len(), "platform": {"os": os, "architecture": arch}});
+    let desc = json!({"mediaType": MANIFEST, "digest": md, "size": mb.len(), "platform": {"os": os, "architecture": arch}});
     Ok((mb, md, desc))
 }
 
@@ -395,7 +381,7 @@ async fn main() -> Result<()> {
     let ((), res) = tokio::try_join!(push_layers(&ctx, &late), configs)?;
     eprintln!("[{:>5.2}s] late layers pushed", t0.elapsed().as_secs_f64());
     stream::iter(&res)
-        .map(|(mb, md, _)| ctx.dest.put_manifest(&ctx.dest_repo, md, "application/vnd.oci.image.manifest.v1+json", mb.clone()))
+        .map(|(mb, md, _)| ctx.dest.put_manifest(&ctx.dest_repo, md, MANIFEST, mb.clone()))
         .buffer_unordered(4).try_collect::<Vec<_>>().await?;
     eprintln!("[{:>5.2}s] platform images pushed", t0.elapsed().as_secs_f64());
 
