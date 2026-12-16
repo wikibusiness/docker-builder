@@ -1769,6 +1769,7 @@ struct Blob {
     host: String,
     repo: String,
     local: Option<PathBuf>,
+    shared_copy: bool,
     upload: Option<Arc<Mutex<Option<crate::registry::Upload>>>>,
     /// directories in the layer, when known without reading it
     dirs: Option<Dirs>,
@@ -1898,6 +1899,7 @@ struct B {
     published: Memo<String>,
     rootfs: Memo<Arc<Files>>,
     uploads: Memo<std::result::Result<(), String>>,
+    coordinator: Option<crate::coalesce::Coordinator>,
     live: Option<crate::live::Live>,
     early_run: Option<Arc<tokio::sync::Semaphore>>,
     warm_platforms: Option<Mutex<HashMap<String, (usize, usize)>>>,
@@ -1924,7 +1926,7 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
 }
 
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
-    Blob { digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
+    Blob { shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
 }
 
 fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
@@ -1935,7 +1937,7 @@ fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Bl
         diff_id: id.as_str().context("layer diff_id")?.into(),
         size: l["size"].as_u64().unwrap_or(0),
         media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
-        host: source.host.clone(), repo: source.repo.clone(), local: None, upload: None, dirs: dirs_from(l),
+        host: source.host.clone(), repo: source.repo.clone(), local: None, shared_copy: false, upload: None, dirs: dirs_from(l),
     })).collect()
 }
 /// The literal leading directories of a source path, before any glob.
@@ -2387,6 +2389,25 @@ impl B {
                 return Ok(());
             }
         }
+        let mut owner = None;
+        if dest && b.shared_copy && b.local.is_some() && upload.is_none() && (256 << 10..64 << 20).contains(&b.size)
+            && let Some(coordinator) = &self.coordinator
+        {
+            match coordinator.claim(&b.digest).await {
+                Some(crate::coalesce::Claim::Owner) => owner = Some(coordinator),
+                Some(crate::coalesce::Claim::Mount(from)) => {
+                    let mounted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        if from == repo { reg.blob_exists(repo, &b.digest).await } else { reg.mount(repo, &b.digest, &from).await }
+                    }).await;
+                    if matches!(mounted, Ok(Ok(true))) {
+                        self.layer_timing("reuse", None, started, std::slice::from_ref(b), "coordinated");
+                        crate::prof::note(&mut sp, "coordinated");
+                        return Ok(());
+                    }
+                }
+                None => {}
+            }
+        }
         let f = self.blob_file(b).await?;
         crate::prof::note(&mut sp, "uploaded");
         let copy = self.live.clone().filter(|_| host == self.dest.host && repo == self.dest.repo).map(|live| {
@@ -2414,6 +2435,9 @@ impl B {
         };
         if dest {
             self.layer_timing("push", None, started, std::slice::from_ref(b), if pushed.is_ok() { "ok" } else { "error" });
+        }
+        if let Some(coordinator) = owner {
+            coordinator.finish(&b.digest, pushed.is_ok()).await;
         }
         if pushed.is_ok() {
             if let Some(path) = hint { put_bg(path, repo.as_bytes().to_vec()); }
@@ -2764,7 +2788,7 @@ impl B {
     async fn flush(self: &Arc<Self>, state: &mut State, pending: &mut Vec<(usize, &Step)>, label: &str, n: usize, (final_stage, stream_platform, last_layer): (bool, Option<&str>, Option<usize>)) -> Result<()> {
         for (i, s) in pending.drain(..) {
             step_open(label, i, n, &s.text);
-            let Op::Copy { dest, chown, chmod, .. } = &s.op else { unreachable!() };
+            let Op::Copy { sources, dest, chown, chmod, .. } = &s.op else { unreachable!() };
             let (chown, dest) = tokio::try_join!(self.ids(state, chown.as_ref()), self.copy_dest(state, dest))?;
             // The same files copied to the same place make the same layer, whatever is below: kept on this
             // machine by content, so an unchanged COPY after a changed step is not read and packed again.
@@ -2775,7 +2799,7 @@ impl B {
             let started = unix_ms();
             let cached = local_step(&memo).and_then(|m| m.layers.into_iter().next());
             let hit = cached.is_some();
-            let b = match cached {
+            let mut b = match cached {
                 Some(b) => b,
                 None => {
                     let b = self.make_layer(state, s, self.context(), (&dest, chown), Instant::now(), final_stage).await?.remove(0);
@@ -2786,6 +2810,7 @@ impl B {
             };
             step_done(label, &format!(" ({:.1} MB)", b.size as f64 / 1e6));
             if final_stage {
+                b.shared_copy = self.coordinator.as_ref().is_some_and(|c| c.matches(sources));
                 self.layer_timing("build", Some(label), started, std::slice::from_ref(&b), if hit { "cached" } else { "ok" });
             }
             if let Some(platform) = stream_platform {
@@ -3503,6 +3528,7 @@ async fn build_in(o: Opts) -> Result<String> {
         .unwrap_or_default();
     let b = Arc::new(B {
         cache_scope, standalone_warmup_slots,
+        coordinator: crate::coalesce::Coordinator::from_env(),
         context,
         o, globals, stages, args, host, cache,
         regs: Default::default(), plans: Default::default(), states: Default::default(), images: Default::default(), tops: Default::default(),
@@ -3823,7 +3849,7 @@ fn local_step_inner(key: &str) -> Option<State> {
             _ => None,
         };
         let dirs = l["dirs"].as_str().and_then(|d| dirs_from(&json!({"annotations": {"imgbuild.dirs": d}})));
-        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, upload: None, dirs });
+        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, upload: None, dirs });
     }
     touch(&p);
     Some(State { layers, cfg: v["cfg"].clone(), key: v["key"].as_str()?.to_string() })

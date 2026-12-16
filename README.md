@@ -27,6 +27,8 @@ Use a separate `--work` directory per concurrent invocation. Only build Dockerfi
 
 ## Pipelined uploads
 
+For concurrent builds in different repositories on one registry, set `IMGBUILD_SHARED_COPY` to an exact context source operand (including any trailing `/.`), plus `IMGBUILD_COORDINATOR_URL`, `IMGBUILD_COORDINATOR_TOKEN` and `IMGBUILD_COORDINATOR_WORKER`. The trusted job endpoint receives bearer-authenticated JSON POSTs with `worker`, `digest` and `action`. For `claim`, reply 204 to elect the uploader or 200 with `{"from":"project/repository"}` once uploaded. The uploader posts `ready` or `failed`. Scope claims to a build group and registry, expire abandoned claims and derive the source repository from the authenticated job. Only final context layers from 256 KiB to under 64 MiB with no upload in progress participate, after ordinary reuse checks. A timeout, unsupported response or failed mount falls back to the normal upload.
+
 Set `IMGBUILD_PIPELINE_UPLOAD=1` for Dockerfile builds with large, frequently changing final-stage layers. As a new COPY or RUN layer is compressed, imgbuild sends complete 64 MiB chunks to the registry, at most two layers at once. The registry commits the blob only after compression finishes and the usual existence and mount checks miss. A failed transfer retries from the completed file. With no node cache, the first upload goes to the cache repository.
 
 Small layers and local cache hits use the normal path. A local miss can send bytes for a blob already in the registry before its digest is known. Leave this off for workloads dominated by those rebuilds.
