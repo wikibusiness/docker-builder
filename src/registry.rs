@@ -100,6 +100,61 @@ fn short_path(p: &str) -> String {
     }).collect::<Vec<_>>().join("/")
 }
 
+pub(crate) const CHUNK: u64 = 64 << 20;
+
+const MAX_UPLOADS: u32 = 2;
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_UPLOADS as usize);
+
+pub(crate) struct Upload {
+    progress: tokio::sync::watch::Sender<(u64, Option<String>)>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    pub started: u128,
+}
+
+impl Upload {
+    pub fn start(reg: Reg, repo: String, file: std::fs::File, size: u64) -> Option<Self> {
+        let slot = SLOTS.try_acquire().ok()?;
+        let (progress, mut rx) = tokio::sync::watch::channel((size, None::<String>));
+        let started = crate::exec::unix_ms();
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            let mut file = tokio::fs::File::from_std(file);
+            let mut loc = reg.start_upload(&repo).await?;
+            let mut off = 0;
+            let result = async {
+                loop {
+                    rx.has_changed()?;
+                    let (size, digest) = rx.wait_for(|(n, digest)| *n >= off + CHUNK || digest.is_some()).await?.clone();
+                    if off == size {
+                        return reg.finish_upload(&repo, &digest.context("missing upload digest")?, loc.clone(), Bytes::new()).await;
+                    }
+                    reg.patch_file(&repo, &mut loc, &mut file, &mut off, size).await?;
+                }
+            }.await;
+            if result.is_err() {
+                let cancel = reg.send(&repo, || reg.c.delete(&loc));
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), cancel).await;
+            }
+            result
+        });
+        Some(Self { progress, task, started })
+    }
+
+    pub async fn drain() {
+        // A cache hit drops the sender; give the worker time to DELETE the incomplete upload before exit.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), SLOTS.acquire_many(MAX_UPLOADS)).await;
+    }
+
+    pub fn progress(&self, size: u64) {
+        self.progress.send_replace((size, None));
+    }
+
+    pub async fn finish(self, digest: &str, size: u64) -> Result<()> {
+        self.progress.send_replace((size, Some(digest.to_string())));
+        self.task.await?
+    }
+}
+
 impl Reg {
     pub fn new(host: &str) -> Reg {
         let local = host.starts_with("localhost") || host.starts_with("127.0.0.1");
@@ -300,30 +355,35 @@ impl Reg {
 
     /// Uploads a file as a blob, in chunks so a multi-GB layer is never held in memory.
     pub async fn put_blob_file(&self, repo: &str, digest: &str, path: &Path) -> Result<()> {
-        use tokio::io::AsyncReadExt;
-        const CHUNK: usize = 64 << 20;
         let size = tokio::fs::metadata(path).await?.len();
-        if size as usize <= CHUNK {
+        if size <= CHUNK {
             return self.put_blob(repo, digest, Bytes::from(tokio::fs::read(path).await?)).await;
         }
         let mut loc = self.start_upload(repo).await?;
         let mut f = tokio::fs::File::open(path).await?;
-        let mut off = 0u64;
+        let mut off = 0;
         while off < size {
-            let mut buf = vec![0u8; CHUNK.min((size - off) as usize)];
-            f.read_exact(&mut buf).await?;
-            let (body, end) = (Bytes::from(buf), off + CHUNK.min((size - off) as usize) as u64 - 1);
-            let r = self.send(repo, || {
-                self.c.patch(&loc).header("Content-Type", "application/octet-stream")
-                    .header("Content-Range", format!("{off}-{end}")).body(body.clone())
-            }).await?;
-            if !r.status().is_success() {
-                bail!("PATCH blob {digest}: {} {}", r.status(), r.text().await.unwrap_or_default());
-            }
-            loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
-            off = end + 1;
+            self.patch_file(repo, &mut loc, &mut f, &mut off, size).await?;
         }
         self.finish_upload(repo, digest, loc, Bytes::new()).await
+    }
+
+    async fn patch_file(&self, repo: &str, loc: &mut String, f: &mut tokio::fs::File, off: &mut u64, size: u64) -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; CHUNK.min(size - *off) as usize];
+        f.read_exact(&mut buf).await?;
+        let end = *off + buf.len() as u64 - 1;
+        let body = Bytes::from(buf);
+        let r = self.send(repo, || {
+            self.c.patch(loc.as_str()).header("Content-Type", "application/octet-stream")
+                .header("Content-Range", format!("{off}-{end}")).body(body.clone())
+        }).await?;
+        if !r.status().is_success() {
+            bail!("PATCH blob {repo}: {} {}", r.status(), r.text().await.unwrap_or_default());
+        }
+        *loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
+        *off = end + 1;
+        Ok(())
     }
 
     fn abs(&self, loc: &str) -> String {
