@@ -10,7 +10,7 @@
 
 use crate::dockerfile::{self, Instr, Stage};
 use crate::{MANIFEST, oci_manifest, sha};
-use crate::layer::{LayerTar, file_digest, finish_layer, plain_of, start_layer, start_layer_as};
+use crate::layer::{LayerTar, Target, file_digest, finish_layer, plain_of, start_layer, start_layer_as};
 use crate::registry::{Reg, Ref};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -526,7 +526,7 @@ fn is_under(p: &str, root: &str) -> bool {
 
 /// `old` with `delta` (a layer of what changed since) applied: one layer, as if the step had made it all at
 /// once. None when an entry of `old` is a hard link to a file `delta` replaces.
-fn merge_layer(old: &Path, delta: &Path, out_dir: &Path) -> Result<Option<(crate::layer::Layer, Dirs)>> {
+fn merge_layer(old: &Path, delta: &Path, out_dir: &Path, target: Target) -> Result<Option<(crate::layer::Layer, Dirs)>> {
     let (mut paths, mut hidden) = (HashSet::new(), HashSet::new());
     for e in tar::Archive::new(open_layer(delta)?).entries()? {
         let p = norm_path(&e?.path()?);
@@ -542,7 +542,7 @@ fn merge_layer(old: &Path, delta: &Path, out_dir: &Path) -> Result<Option<(crate
         }
     }
     let shadowed = |p: &str| paths.contains(p) || hidden.contains("") || p.match_indices('/').any(|(i, _)| hidden.contains(&p[..i]));
-    let (tmp, mut b) = start_layer(out_dir)?;
+    let (tmp, mut b) = start_layer_as(out_dir, false, target)?;
     let mut dirs = BTreeMap::new();
     for (f, is_old) in [(old, true), (delta, false)] {
         for e in tar::Archive::new(read_layer(f)?).entries()? {
@@ -706,8 +706,8 @@ async fn export_tree(b: &Arc<B>, state: &State, prefix: &str, dest: &Path) -> Re
 }
 
 /// A deterministic zstd layer of `entries`, in order.
-fn write_layer(entries: &[Entry], out_dir: &Path) -> Result<crate::layer::Layer> {
-    let (tmp, mut b) = start_layer(out_dir)?;
+fn write_layer(entries: &[Entry], out_dir: &Path, target: Target) -> Result<crate::layer::Layer> {
+    let (tmp, mut b) = start_layer_as(out_dir, false, target)?;
     let mut open: HashMap<Arc<PathBuf>, Arc<File>> = HashMap::new();
     // Extract gives a hard link its target's slice (the same Arc): the same slice again is a hard link, as
     // BuildKit keeps it. A COPY source followed through a symlink gets an Arc of its own.
@@ -905,7 +905,7 @@ fn copy_in(mut docker: Command, name: &str, layers: &[PathBuf], marker: bool) ->
 /// directories turned into OCI ones. Mounts' contents are not in it; directories made only to hold a mount
 /// target are dropped, as BuildKit does. None when the upper directory is not found or holds something
 /// this does not convert (overlay metacopy or redirect, device files); the caller then reads the container.
-fn layer_from_upper(docker: &dyn Fn() -> Command, xfer: &Xfer, marker: &str, out_dir: &Path, mounts: &[String], plain: bool, epoch: u64) -> Result<Option<(crate::layer::Layer, Dirs)>> {
+fn layer_from_upper(docker: &dyn Fn() -> Command, xfer: &Xfer, marker: &str, (out_dir, target): (&Path, Target), mounts: &[String], plain: bool, epoch: u64) -> Result<Option<(crate::layer::Layer, Dirs)>> {
     let roots = [
         "/proc/1/root/var/lib/desktop-containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/*/fs",
         "/proc/1/root/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/*/fs",
@@ -947,7 +947,7 @@ fn layer_from_upper(docker: &dyn Fn() -> Command, xfer: &Xfer, marker: &str, out
         }
         None => Box::new(child.stdout.take().unwrap()),
     };
-    let (tmp, mut b) = start_layer_as(out_dir, plain)?;
+    let (tmp, mut b) = start_layer_as(out_dir, plain, target)?;
     let mut dirs = BTreeMap::new();
     let mut written = std::collections::HashSet::new();
     type Pending = (String, Meta, Vec<(String, Vec<u8>)>, bool);
@@ -1085,7 +1085,7 @@ enum Take {
 /// makes dockerd send its whole tree; without, the layer has no entry for it. A directory that only holds
 /// a mount target never gets one. None when the layer cannot be made this way (a hard link to a file the
 /// RUN did not touch, a device file): the caller commits instead.
-fn layer_from_container(docker: &dyn Fn() -> Command, name: &str, out_dir: &Path, mounts: &[String], own_dirs: bool, plain: bool) -> Result<Option<(crate::layer::Layer, Dirs)>> {
+fn layer_from_container(docker: &dyn Fn() -> Command, name: &str, (out_dir, target): (&Path, Target), mounts: &[String], own_dirs: bool, plain: bool) -> Result<Option<(crate::layer::Layer, Dirs)>> {
     let (mut kinds, mut gone) = (BTreeMap::new(), vec![]);
     for l in sh(docker().args(["diff", name]))?.lines() {
         let Some((kind, p)) = l.split_once(' ') else { continue };
@@ -1197,7 +1197,7 @@ fn layer_from_container(docker: &dyn Fn() -> Command, name: &str, out_dir: &Path
         });
         reads.extend(groups.into_iter().map(|(top, (set, whole))| (top, Take::Pick(set, whole))));
     }
-    let (tmp, mut b) = start_layer_as(out_dir, plain)?;
+    let (tmp, mut b) = start_layer_as(out_dir, plain, target)?;
     // Whiteouts first: our own extract applies a layer's entries in order. A deleted path that has entries
     // again was replaced as a whole (overlay reports an opaque directory as deleted), so it hides the lower
     // directory's contents instead.
@@ -1360,12 +1360,12 @@ struct CopyMap {
 
 type RunLayer = (Option<Blob>, [f64; 3]);
 
-fn run_layer(docker: &dyn Fn() -> Command, upper: Option<&Xfer>, name: &str, work: &Path, targets: &[String], own_dirs: bool, epoch: Option<u64>) -> Result<Option<(crate::layer::Layer, Dirs)>> {
+fn run_layer(docker: &dyn Fn() -> Command, upper: Option<&Xfer>, name: &str, output: (&Path, Target), targets: &[String], own_dirs: bool, epoch: Option<u64>) -> Result<Option<(crate::layer::Layer, Dirs)>> {
     if let Some(x) = upper
-        && let Some(l) = layer_from_upper(docker, x, &format!(".{name}"), work, targets, epoch.is_none(), epoch.unwrap_or_default())? {
+        && let Some(l) = layer_from_upper(docker, x, &format!(".{name}"), output.clone(), targets, epoch.is_none(), epoch.unwrap_or_default())? {
         return Ok(Some(l));
     }
-    layer_from_container(docker, name, work, targets, own_dirs, epoch.is_none())
+    layer_from_container(docker, name, output, targets, own_dirs, epoch.is_none())
 }
 
 enum Delta {
@@ -1769,6 +1769,7 @@ struct Blob {
     host: String,
     repo: String,
     local: Option<PathBuf>,
+    upload: Option<Arc<Mutex<Option<crate::registry::Upload>>>>,
     /// directories in the layer, when known without reading it
     dirs: Option<Dirs>,
 }
@@ -1923,7 +1924,7 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
 }
 
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
-    Blob { digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), dirs: Some(dirs) }
+    Blob { digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
 }
 
 fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
@@ -1934,7 +1935,7 @@ fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Bl
         diff_id: id.as_str().context("layer diff_id")?.into(),
         size: l["size"].as_u64().unwrap_or(0),
         media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
-        host: source.host.clone(), repo: source.repo.clone(), local: None, dirs: dirs_from(l),
+        host: source.host.clone(), repo: source.repo.clone(), local: None, upload: None, dirs: dirs_from(l),
     })).collect()
 }
 /// The literal leading directories of a source path, before any glob.
@@ -1965,6 +1966,17 @@ impl B {
 
     fn reg(&self, host: &str) -> Reg {
         self.regs.lock().unwrap().entry(host.to_string()).or_insert_with(|| Reg::new(host)).clone()
+    }
+
+    // Without a node cache, record_bg publishes to the cache repo first; the destination mounts from it.
+    fn upload_repo(&self) -> &Ref {
+        if node_cache("steps").is_some() { &self.dest } else { &self.cache }
+    }
+
+    fn pipeline(&self, final_stage: bool) -> Target {
+        if !final_stage || std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() != Ok("1") { return None; }
+        let r = self.upload_repo();
+        Some((self.reg(&r.host), r.repo.clone()))
     }
 
     fn platform_vars(&self, tp: &str) -> BTreeMap<String, String> {
@@ -2342,6 +2354,10 @@ impl B {
         let reg = self.reg(host);
         let dest = host == self.dest.host && repo == self.dest.repo;
         let started = unix_ms();
+        let upload = b.upload.as_ref().and_then(|u| {
+            let r = self.upload_repo();
+            if host == r.host && repo == r.repo { u.lock().unwrap().take() } else { None }
+        });
         if reg.blob_exists(repo, &b.digest).await? {
             if dest {
                 self.layer_timing("reuse", None, started, std::slice::from_ref(b), "exists");
@@ -2385,8 +2401,17 @@ impl B {
         if log {
             eprintln!("live upload: start {}", b.digest);
         }
-        let started = unix_ms();
-        let pushed = reg.put_blob_file(repo, &b.digest, &f).await;
+        let started = upload.as_ref().map_or_else(unix_ms, |u| u.started);
+        let pushed = match upload {
+            Some(u) => match u.finish(&b.digest, b.size).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("pipelined upload failed for {}: {e:#}; retrying from file", b.digest);
+                    reg.put_blob_file(repo, &b.digest, &f).await
+                }
+            },
+            None => reg.put_blob_file(repo, &b.digest, &f).await,
+        };
         if dest {
             self.layer_timing("push", None, started, std::slice::from_ref(b), if pushed.is_ok() { "ok" } else { "error" });
         }
@@ -2707,7 +2732,7 @@ impl B {
                                 Some(fs) => fs,
                                 None => self.materialize(&from, &wanted[src]).await?,
                             };
-                            let bs = self.make_layer(&state, s, Tree::Image(&fs), &dest, chown, tc).await?;
+                            let bs = self.make_layer(&state, s, Tree::Image(&fs), (&dest, chown), tc, final_stage).await?;
                             step_done(&label, &format!(" ({:.1} MB)", bs.iter().map(|b| b.size).sum::<u64>() as f64 / 1e6));
                             state.layers.extend(bs);
                         }
@@ -2753,7 +2778,7 @@ impl B {
             let b = match cached {
                 Some(b) => b,
                 None => {
-                    let b = self.make_layer(state, s, self.context(), &dest, chown, Instant::now()).await?.remove(0);
+                    let b = self.make_layer(state, s, self.context(), (&dest, chown), Instant::now(), final_stage).await?.remove(0);
                     let st = State { layers: vec![b.clone()], cfg: Value::Null, key: memo.clone() };
                     self.record_bg(&st, &memo, None, None).await?;
                     b
@@ -2876,7 +2901,7 @@ impl B {
     /// them gets them created as 0755 root by Docker, which in overlayfs hides e.g. /tmp's 1777.
     /// Missing directories (the destination and its parents) are created as BuildKit does: `--chown` owner
     /// (else root), `--chmod` mode (else 0755); existing ones are kept as they are.
-    async fn make_layer(self: &Arc<Self>, state: &State, step: &Step, tree: Tree<'_>, dest: &str, chown: Option<(u64, u64)>, tc: Instant) -> Result<Vec<Blob>> {
+    async fn make_layer(self: &Arc<Self>, state: &State, step: &Step, tree: Tree<'_>, (dest, chown): (&str, Option<(u64, u64)>), tc: Instant, final_stage: bool) -> Result<Vec<Blob>> {
         let Op::Copy { src, sources, chmod, .. } = &step.op else { unreachable!() };
         let (ctx, chmod) = (matches!(src, Src::Context), *chmod);
         let tm = tc.elapsed().as_secs_f64();
@@ -2920,9 +2945,10 @@ impl B {
         let groups = if !ctx && all.len() >= 1500 {
             split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
         } else { vec![all] };
+        let target = self.pipeline(final_stage);
         let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
-            Ok(local_blob(write_layer(&g, &work)?, dirs_of(&g)))
+            Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g)))
         }).collect::<Result<_>>()).await??;
         let size = out.iter().map(|b| b.size).sum::<u64>();
         crate::prof::note(&mut sp, &format!("{:.1} MB in {} layers", size as f64 / 1e6, out.len()));
@@ -3173,6 +3199,7 @@ impl B {
         let work = scratch(&self.o.work).join("layers");
         let (daemon, name) = (daemon.clone(), name.clone());
         let epoch = self.o.epoch;
+        let target = self.pipeline(final_stage);
         let out = tokio::task::spawn_blocking(move || -> Result<RunLayer> {
             let docker = || {
                 let mut c = docker_cache::command(daemon.as_deref());
@@ -3216,7 +3243,7 @@ impl B {
             let ran = t0.elapsed().as_secs_f64();
             {
                 let _s = crate::prof::span("run-layer", || if upper.is_some() { "upper dir".into() } else { "container".into() });
-                if let Some((l, dirs)) = run_layer(&docker, upper.as_ref(), &name, &work, &targets, true, final_stage.then_some(epoch))? {
+                if let Some((l, dirs)) = run_layer(&docker, upper.as_ref(), &name, (&work, target), &targets, true, final_stage.then_some(epoch))? {
                     used_image(daemon.as_deref(), &img);
                     return Ok((Some(local_blob(l, dirs)), [ran, t0.elapsed().as_secs_f64() - ran, 0.0]));
                 }
@@ -3243,7 +3270,7 @@ impl B {
         if pushed.layers.len() == state.layers.len() {
             // Nothing changed, so docker committed no layer; keep one per step, as `docker build` does.
             let work = scratch(&self.o.work).join("layers");
-            let l = tokio::task::spawn_blocking(move || write_layer(&[], &work)).await??;
+            let l = tokio::task::spawn_blocking(move || write_layer(&[], &work, None)).await??;
             return Ok(vec![local_blob(l, Default::default())]);
         }
         ensure!(pushed.layers.len() == state.layers.len() + 1, "committed image has {} layers, expected {}", pushed.layers.len(), state.layers.len() + 1);
@@ -3303,6 +3330,7 @@ impl B {
         let args = argv[1..].to_vec();
         let snapshot = (depth == 0 && seed.get("image") == Some(&Value::Null)).then(|| old.clone());
         let epoch = self.o.epoch;
+        let target = self.pipeline(final_stage);
         let out = tokio::task::spawn_blocking(move || -> Result<Option<(crate::layer::Layer, Dirs)>> {
             let docker = || docker_cache::command(daemon.as_deref());
             // Every file the seed's changed layers had is in this build's, so the copy leaves nothing stale.
@@ -3362,7 +3390,7 @@ impl B {
                 ensure!(status.success(), "RUN failed ({status})");
                 let ran = t0.elapsed().as_secs_f64();
                 let sp = crate::prof::span("incr-layer", String::new);
-                let d = run_layer(&docker, upper.as_ref(), &name, &work, &targets, false, final_stage.then_some(epoch))?;
+                let d = run_layer(&docker, upper.as_ref(), &name, (&work, None), &targets, false, final_stage.then_some(epoch))?;
                 drop(sp);
                 let Some((d, dirs)) = d else {
                     crate::prof::record("incr-skip", || format!("{label}: no layer read back"), Instant::now());
@@ -3376,7 +3404,7 @@ impl B {
                     return Ok(Some((d, dirs)));
                 }
                 let _s = crate::prof::span("incr-merge", String::new);
-                let merged = merge_layer(&old_file, &d.path, &work)?;
+                let merged = merge_layer(&old_file, &d.path, &work, target)?;
                 if trace {
                     eprintln!("  trace incremental: create+cp {copied:.2}s, run {:.2}s, read {:.2}s, merge {:.2}s", ran - copied, read - ran, t0.elapsed().as_secs_f64() - read);
                 }
@@ -3406,6 +3434,7 @@ pub async fn build(mut o: Opts) -> Result<String> {
     let prune = tokio::task::spawn_blocking(prune_node_cache);
     let r = build_in(o).await;
     drain_memos().await;
+    crate::registry::Upload::drain().await;
     let r = match (r, drain_records().await) {
         (Ok(v), Ok(())) => Ok(v),
         (Err(e), _) | (_, Err(e)) => Err(e),
@@ -3595,7 +3624,7 @@ fn incremental(argv: &[String]) -> bool {
     }))
 }
 
-fn unix_ms() -> u128 {
+pub(crate) fn unix_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
 }
 
@@ -3794,7 +3823,7 @@ fn local_step_inner(key: &str) -> Option<State> {
             _ => None,
         };
         let dirs = l["dirs"].as_str().and_then(|d| dirs_from(&json!({"annotations": {"imgbuild.dirs": d}})));
-        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, dirs });
+        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, upload: None, dirs });
     }
     touch(&p);
     Some(State { layers, cfg: v["cfg"].clone(), key: v["key"].as_str()?.to_string() })
@@ -4071,7 +4100,7 @@ mod tests {
             let mut entries = t.copy_entries(&sources, "/app/", None, None)?;
             assert_eq!(entries.len(), 3);
             for_context(&mut entries);
-            Ok(write_layer(&entries, &root)?.digest)
+            Ok(write_layer(&entries, &root, None)?.digest)
         };
         assert_eq!(digest(dir)?, digest(archive)?);
         fs::remove_dir_all(root)?;
@@ -4381,7 +4410,7 @@ mod tests {
         let ent = |p: &str, k: Kind, mtime| Entry { path: p.into(), kind: k, meta: Meta { uid: 0, gid: 0, mode: 0o644, mtime } };
         let layer = |mut v: Vec<Entry>, n: &str| {
             canonical(&mut v, 1000);
-            write_layer(&v, &root.join(n)).unwrap().digest
+            write_layer(&v, &root.join(n), None).unwrap().digest
         };
         let x = vec![ent("d", Kind::Dir, 5000), ent("d/a", Kind::File(a.clone()), 5000), ent("d/b", Kind::File(b.clone()), 7)];
         let y = vec![ent("d/b", Kind::File(b), 7), ent("d/a", Kind::File(a), 9000), ent("d", Kind::Dir, 1234)];
@@ -4401,7 +4430,7 @@ mod tests {
             for_context(&mut v);
             assert_eq!(v[0].meta.mtime, CONTEXT_MTIME);
             canonical(&mut v, CONTEXT_MTIME);
-            write_layer(&v, &root.join(n)).unwrap().digest
+            write_layer(&v, &root.join(n), None).unwrap().digest
         };
         assert_eq!(layer(1_700_000_000, "x"), layer(1_800_000_000, "y"));
         let _ = fs::remove_dir_all(&root);
@@ -4504,7 +4533,7 @@ mod tests {
         };
         let base = mk("base.tar", &[("a/nested/old", Some("x"), None), ("b/old", Some("x"), None), ("ab/keep", Some("y"), None)]);
         let delta = mk("delta.tar", &[(".wh.a", Some(""), None), ("b/.wh..wh..opq", Some(""), None), ("b/new", Some("z"), None)]);
-        let (merged, _) = merge_layer(&base, &delta, &root.join("merged")).unwrap().unwrap();
+        let (merged, _) = merge_layer(&base, &delta, &root.join("merged"), None).unwrap().unwrap();
         for layers in [vec![base, delta], vec![merged.path]] {
             let fs = extract(&root.join("deleted"), &layers, &[]).unwrap();
             let entries = Tree::Image(&fs).copy_entries(&["/".into()], "/", None, None).unwrap();
@@ -4531,8 +4560,8 @@ mod tests {
         assert_eq!((e[0].meta.uid, e[0].meta.gid, e[0].meta.mode), (1, 2, 0o640));
         let d = Tree::Image(&files).copy_entries(&["/usr/lib".into()], "/x", None, None).unwrap();
         assert_eq!(d.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["x/a.so.1", "x/b.so.1"], "the destination directory is not the source's (BuildKit)");
-        let l = write_layer(&d, &root.join("out")).unwrap();
-        assert_eq!(l.digest, write_layer(&d, &root.join("out2")).unwrap().digest, "layers are reproducible");
+        let l = write_layer(&d, &root.join("out"), None).unwrap();
+        assert_eq!(l.digest, write_layer(&d, &root.join("out2"), None).unwrap().digest, "layers are reproducible");
         fs::remove_dir_all(&root).unwrap();
     }
 }

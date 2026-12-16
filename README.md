@@ -25,6 +25,12 @@ To skip unpacking a Git archive, pipe `git archive --format=tar HEAD` into the b
 
 Use a separate `--work` directory per concurrent invocation. Only build Dockerfiles you trust.
 
+## Pipelined uploads
+
+Set `IMGBUILD_PIPELINE_UPLOAD=1` for Dockerfile builds with large, frequently changing final-stage layers. As a new COPY or RUN layer is compressed, imgbuild sends complete 64 MiB chunks to the registry, at most two layers at once. The registry commits the blob only after compression finishes and the usual existence and mount checks miss. A failed transfer retries from the completed file. With no node cache, the first upload goes to the cache repository.
+
+Small layers and local cache hits use the normal path. A local miss can send bytes for a blob already in the registry before its digest is known. Leave this off for workloads dominated by those rebuilds.
+
 ## Live staging pulls
 
 A pull that starts before a push ends cannot get anything: a registry refuses a manifest whose layers are missing. With

@@ -30,6 +30,7 @@ jobs:
           bash tests/incremental.sh
           IMGBUILD_LAZY_SEEDS=1 bash tests/incremental.sh
           bash tests/duplicate-platforms.sh
+          bash tests/pipeline-upload.sh
           bash tests/cache-scope.sh
         env:
           IMGBUILD: ${{ github.workspace }}/target/debug/imgbuild
