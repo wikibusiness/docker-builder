@@ -1,4 +1,5 @@
 mod cdn;
+mod coalesce;
 mod dockerfile;
 mod docker_cache;
 mod exec;
