@@ -3209,14 +3209,14 @@ impl B {
             let (daemon, name, key) = (daemon.clone(), name.clone(), lookup.to_string());
             let image = format!("imgbuild-seed:{}-{run_id}", &lin[..16]);
             let pre = state.layers.len();
-            // Published layers have clamped mtimes; incremental overlays also contain changed inputs.
-            let whole = !final_stage && depth == 0;
-            if whole && std::env::var("IMGBUILD_LAZY_SEEDS").as_deref() == Ok("1") {
+            if !final_stage && depth == 0 && std::env::var("IMGBUILD_LAZY_SEEDS").as_deref() == Ok("1") {
                 save_seed(&lin, None, &key, pre, depth, daemon.as_deref());
                 remove_container(daemon.as_deref(), &name);
                 return layers;
             }
-            let snapshot = whole.then(|| {
+            // Docker commit can miss same-size rewrites within a second. Reuse the captured layers
+            // except in the final stage, where published layers have clamped mtimes.
+            let snapshot = (!final_stage).then(|| {
                 let mut s = state.clone();
                 s.layers.extend_from_slice(&layers);
                 s.cfg = with_diff_ids(&step.cfg, &s.layers);
@@ -3226,13 +3226,13 @@ impl B {
                 let daemon = daemon.as_deref();
                 let loaded = snapshot.is_some_and(|s| {
                     let _span = crate::prof::span("seed-load", || image.clone());
-                    matches!(import_state(&s, daemon, image.clone(), pre), Ok(Some(_)))
+                    matches!(import_state(&s, daemon, image.clone(), s.layers.len() - 1), Ok(Some(_)))
                 });
                 let commit = || {
                     let _span = crate::prof::span("seed-commit", || image.clone());
                     sh(docker_cache::command(daemon).args(["commit", "--change", &format!("LABEL {}", docker_cache::IMAGE_LABEL), &name, &image])).is_ok()
                 };
-                if loaded || commit() || commit() {
+                if loaded || (final_stage || depth == 0) && (commit() || commit()) {
                     save_seed(&lin, Some(&image), &key, pre, depth, daemon);
                 }
                 remove_container(daemon, &name);
