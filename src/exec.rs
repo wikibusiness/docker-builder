@@ -867,7 +867,12 @@ pub fn local_content_file(digest: &str, path: &Path) -> bool {
                 n => h.update(&buf[..n]),
             }
         }
-        Ok(hex::encode(h.finalize()) == hex && (fs::rename(&f, path).is_ok() || fs::copy(&f, path).is_ok()))
+        Ok(hex::encode(h.finalize()) == hex && (fs::rename(&f, path).is_ok() || {
+            let tmp = path.with_extension(format!("tmp-{}", uniq()));
+            let ok = fs::copy(&f, &tmp).and_then(|_| fs::rename(&tmp, path)).is_ok();
+            let _ = fs::remove_file(&tmp);
+            ok
+        }))
     })().unwrap_or(false);
     let _ = fs::remove_file(&f);
     good
@@ -4096,7 +4101,7 @@ fn prune_node_cache() {
             docker_cache::prune(Some(host), false);
         }
     }
-    for d in ["dirs", "copyseeds", ""] {
+    for d in ["dirs", "copyseeds", "blobs", ""] {
         for e in node_cache(d).and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
             let old = e.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600);
             if old && e.path().extension().is_some_and(|x| x.to_string_lossy().starts_with("tmp-")) {
