@@ -30,7 +30,7 @@ set -eu
 [ "$1" = install ]
 if [ -f /output/result ]; then echo "reused-seed $(cat /output/result)"; else echo fresh-run; fi
 mkdir -p /output
-cp /input /output/result
+cp -p /input /output/result
 EOF
 chmod +x "$context/pnpm"
 
@@ -57,6 +57,9 @@ for n in 1 2 3; do
       set -- /.imgbuild-*
       test ! -e "$1" || { echo "seed contains $1" >&2; exit 1; }
     ' sh "$value"
+    step=$(jq -er .step "$IMGBUILD_CACHE_DIR"/seeds/*)
+    docker image inspect --format '{{json .RootFS.Layers}}' "$seed" |
+      jq -e --slurpfile step "$IMGBUILD_CACHE_DIR/steps/$step" '. == $step[0].cfg.rootfs.diff_ids' >/dev/null
     if [ -n "$(docker ps -aq --filter "ancestor=$seed")" ]; then
       echo "imgbuild left a container holding seed image $seed" >&2
       exit 1
