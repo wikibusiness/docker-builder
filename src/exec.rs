@@ -1528,7 +1528,54 @@ impl Drop for Tr {
     }
 }
 
+/// A layer tar kept from an earlier build that is cut short. It was removed, so the next try makes it again.
+#[derive(Debug)]
+struct ShortTar(String);
+
+impl std::fmt::Display for ShortTar {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ShortTar {}
+
+/// The error for `src` ending early. A tar kept from an earlier build is removed so the next try makes it
+/// again; one this extract made fails the build.
+fn ended_early(src: &Path, reused: bool, e: anyhow::Error) -> anyhow::Error {
+    let e = e.context(format!("{} is cut short", src.display()));
+    match reused && fs::remove_file(src).is_ok() {
+        true => ShortTar(format!("{e:#}")).into(),
+        false => e,
+    }
+}
+
 fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<Files> {
+    // Not endless: each ShortTar removed one existing file, and a tar made by this extract never is one.
+    loop {
+        match extract_once(dir, layers, prefixes) {
+            Err(e) if e.is::<ShortTar>() => eprintln!("warning: {e}, making it again"),
+            r => return r,
+        }
+    }
+}
+
+/// Keeps `t` as the node cache's `c` without rewriting a `c` that other builds on the node may be reading.
+fn keep(t: &Path, c: &Path) -> io::Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fs::create_dir_all(c.parent().unwrap_or(Path::new("")))?;
+    match fs::hard_link(t, c) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            let tmp = c.with_file_name(format!(".tmp-{}-{}", uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            fs::copy(t, &tmp).and_then(|_| fs::rename(&tmp, c)).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+fn extract_once(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<Files> {
     let tars = dir.with_extension("tars");
     let _ = fs::remove_dir_all(&tars);
     fs::create_dir_all(&tars)?;
@@ -1539,31 +1586,34 @@ fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<Files>
     for (i, layer) in layers.iter().enumerate() {
         let t_layer = Instant::now();
         let cached = subsets.as_ref().map(|d| d.join(h(&["links", &layer.file_name().unwrap_or_default().to_string_lossy(), &prefixes.join("\0")])));
-        let src = match &cached {
-            _ if plain_of(layer).exists() => plain_of(layer),
+        let (src, reused) = match &cached {
+            _ if plain_of(layer).exists() => (plain_of(layer), true),
             Some(c) if c.exists() => {
                 touch(c);
-                c.clone()
+                (c.clone(), true)
             }
             _ => {
                 let t = tars.join(i.to_string());
                 layer_subset(layer, prefixes, &t)?;
                 if let Some(c) = &cached {
-                    let _ = fs::create_dir_all(c.parent().unwrap()).and_then(|_| fs::hard_link(&t, c).or_else(|_| fs::copy(&t, c).map(|_| ())));
+                    let _ = keep(&t, c);
                 }
-                t
+                (t, false)
             }
         };
         let src = Arc::new(src);
         let t_sub = t_layer.elapsed().as_millis();
         let _tr = Tr(t_layer, t_sub, i);
         let f = File::open(src.as_ref())?;
-        let small = f.metadata()?.len() <= 32 << 20;
+        let len = f.metadata()?.len();
+        let small = len <= 32 << 20;
         let mut ar = tar::Archive::new(io::BufReader::with_capacity(if small { 1 << 20 } else { 512 }, f));
         let mut skipped = HashMap::new();
         let entries = if small { ar.entries()? } else { ar.entries_with_seek()? };
+        let mut end = 0;
         for e in entries {
-            let e = e?;
+            let e = e.map_err(|e| ended_early(&src, reused, e.into()))?;
+            end = end.max(e.raw_file_position() + e.size().next_multiple_of(512));
             let path = e.path()?;
             let raw = path.to_string_lossy();
             if raw.split('/').any(|c| c == "..") { continue; }
@@ -1603,6 +1653,10 @@ fn extract(dir: &Path, layers: &[PathBuf], prefixes: &[String]) -> Result<Files>
                 _ => continue,
             };
             files.put(child(&dir, name), kind, meta);
+        }
+        // A whole tar has a zero block after its last entry: without one, the listing stopped where the file did.
+        if len < end + 512 {
+            return Err(ended_early(&src, reused, anyhow::anyhow!("{len} bytes, its entries end at {end}")));
         }
     }
     Ok(files)
@@ -4374,6 +4428,52 @@ mod tests {
         assert!(matches!(copy_delta(&moved, &p, Some(&map(true)), &out).unwrap(), Delta::Unsafe), "the source itself removed");
         let link = mk("s.tar", &[("app", Some("not a dir"))]);
         assert!(matches!(copy_delta(&link, &p, Some(&map(true)), &out).unwrap(), Delta::Unsafe), "a file above the source");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_kept_layer_tar_cut_short_is_made_again() {
+        let root = std::env::temp_dir().join(format!("imgbuild-short-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let layer = root.join("l");
+        let mut b = tar::Builder::new(File::create(&layer).unwrap());
+        for (path, data) in [("app/a", vec![1u8; 3000]), ("app/b", b"bb".to_vec())] {
+            let mut hd = tar::Header::new_gnu();
+            hd.set_size(data.len() as u64);
+            hd.set_mode(0o644);
+            hd.set_uid(0);
+            hd.set_gid(0);
+            hd.set_mtime(0);
+            b.append_data(&mut hd, path, data.as_slice()).unwrap();
+        }
+        b.finish().unwrap();
+        drop(b);
+        let whole = fs::read(&layer).unwrap();
+        // Inside a's data, and right after it, where b's header was.
+        for cut in [1500, 512 + 3072] {
+            fs::write(plain_of(&layer), &whole[..cut]).unwrap();
+            let files = extract(&root.join("fs"), std::slice::from_ref(&layer), &[]).unwrap();
+            assert_eq!(files.read("app/a").unwrap(), vec![1u8; 3000]);
+            assert_eq!(files.read("app/b").unwrap(), b"bb");
+            assert!(!plain_of(&layer).exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keep_leaves_a_cached_file_in_place() {
+        let root = std::env::temp_dir().join(format!("imgbuild-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (t, c) = (root.join("t"), root.join("subsets/c"));
+        fs::create_dir_all(c.parent().unwrap()).unwrap();
+        fs::write(&t, "new").unwrap();
+        fs::write(&c, "in use").unwrap();
+        keep(&t, &c).unwrap();
+        assert_eq!(fs::read(&c).unwrap(), b"in use");
+        fs::remove_file(&c).unwrap();
+        keep(&t, &c).unwrap();
+        assert_eq!(fs::read(&c).unwrap(), b"new");
         let _ = fs::remove_dir_all(&root);
     }
 
