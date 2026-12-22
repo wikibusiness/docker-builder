@@ -59,6 +59,8 @@ With a persistent `IMGBUILD_CACHE_DIR`, set `IMGBUILD_LAZY_SEEDS=1` to defer imp
 
 On a shared builder, set `IMGBUILD_CACHE_SCOPE` in the trusted job launcher before `imgbuild build` to keep Dockerfile cache mounts, step results and incremental seeds distinct. Include the trust domain, toolchain and build target in the scope, and keep it stable across builds that should reuse cache. Do not take it from Dockerfile arguments or other job-controlled input. Unset preserves existing cache names and keys. This does not isolate daemon or registry access; jobs must not have access to either control plane.
 
+Set `IMGBUILD_READONLY_CACHES` in the same launcher to a space-separated list of cache mount ids that this build may read but not write. Trusted builds can then fill a cache that untrusted builds reuse without being able to change what a trusted build reads from it.
+
 ## Releases
 
 Release Please opens a version and changelog PR from Conventional Commits on

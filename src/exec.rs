@@ -77,6 +77,13 @@ fn scoped_key(scope: Option<&str>, key: String) -> String {
     }
 }
 
+fn cache_volume(scope: Option<&str>, id: &str) -> String {
+    match scope {
+        Some(scope) => format!("imgbuild-cache-scoped-{}", h(&[scope, id])),
+        None => format!("imgbuild-cache-{}", &h(&[id])[..16]),
+    }
+}
+
 fn arch_of(platform: &str) -> &str {
     platform.split('/').nth(1).unwrap_or("amd64")
 }
@@ -1950,6 +1957,7 @@ struct B {
     host: String,
     cache: Ref,
     cache_scope: Option<String>,
+    readonly_volumes: Vec<String>,
     regs: Mutex<HashMap<String, Reg>>,
     plans: Memo<Arc<Plan>>,
     states: Memo<std::result::Result<State, String>>,
@@ -2306,11 +2314,7 @@ impl B {
                                 let id = kv.get("id").copied().unwrap_or(target);
                                 // One volume for every platform, as in BuildKit: what a cache holds that does not depend on
                                 // the CPU (downloads, wheels built from source) is then made once, by the native run.
-                                let volume = match self.cache_scope.as_deref() {
-                                    Some(scope) => format!("imgbuild-cache-scoped-{}", h(&[scope, id])),
-                                    None => format!("imgbuild-cache-{}", &h(&[id])[..16]),
-                                };
-                                mounts.push((volume, target.to_string()));
+                                mounts.push((cache_volume(self.cache_scope.as_deref(), id), target.to_string()));
                             }
                             Some(("network", n)) => network = Some(n.to_string()),
                             _ => bail!("RUN --{flag} is not supported"),
@@ -3185,7 +3189,7 @@ impl B {
             opts.extend(["--env".into(), "QEMU_CPU=neoverse-n1".into()]);
         }
         for (v, t) in mounts {
-            opts.extend(["--volume".into(), format!("{v}:{t}")]);
+            opts.extend(["--volume".into(), format!("{v}:{t}{}", if self.readonly_volumes.contains(v) { ":ro" } else { "" })]);
         }
         // `--env NAME` takes the value from docker's own environment, so it is in no argument list or log.
         let secret_env: Vec<(String, String)> = secrets.iter().filter_map(|(src, var)| Some((var.clone(), std::env::var(src).ok().filter(|v| !v.is_empty())?))).collect();
@@ -3581,6 +3585,8 @@ async fn build_in(o: Opts) -> Result<String> {
         ensure!(!s.trim().is_empty(), "IMGBUILD_CACHE_SCOPE must not be empty");
         Ok(s)
     }).transpose()?;
+    let readonly_volumes = std::env::var("IMGBUILD_READONLY_CACHES").unwrap_or_default()
+        .split_whitespace().map(|id| cache_volume(cache_scope.as_deref(), id)).collect();
     let standalone_warmup_slots = std::env::var("IMGBUILD_STANDALONE_WARMUP_SLOTS").ok()
         .filter(|s| !s.trim().is_empty()).map(|s| {
             s.split(',').map(|slot| slot.trim().parse::<std::num::NonZeroUsize>().map(|slot| slot.get()))
@@ -3588,7 +3594,7 @@ async fn build_in(o: Opts) -> Result<String> {
         }).transpose().context("IMGBUILD_STANDALONE_WARMUP_SLOTS must be comma-separated positive slot numbers")?
         .unwrap_or_default();
     let b = Arc::new(B {
-        cache_scope, standalone_warmup_slots,
+        cache_scope, readonly_volumes, standalone_warmup_slots,
         coordinator: crate::coalesce::Coordinator::from_env(),
         context,
         o, globals, stages, args, host, cache,
