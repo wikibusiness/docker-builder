@@ -3222,12 +3222,14 @@ impl B {
                 s.cfg = with_diff_ids(&step.cfg, &s.layers);
                 s
             });
+            let importing = snapshot.as_ref().map(|s| Importing::start(daemon.as_deref(), s));
             SEEDING.lock().unwrap().push(std::thread::spawn(move || {
                 let daemon = daemon.as_deref();
                 let loaded = snapshot.is_some_and(|s| {
                     let _span = crate::prof::span("seed-load", || image.clone());
                     matches!(import_state(&s, daemon, image.clone(), s.layers.len() - 1), Ok(Some(_)))
                 });
+                drop(importing);
                 let commit = || {
                     let _span = crate::prof::span("seed-commit", || image.clone());
                     sh(docker_cache::command(daemon).args(["commit", "--change", &format!("LABEL {}", docker_cache::IMAGE_LABEL), &name, &image])).is_ok()
@@ -3985,7 +3987,40 @@ fn lock_load(key: &str) -> Option<File> {
     (rc == 0).then_some(f)
 }
 
+/// Seed imports in progress, by daemon and layer chain. A RUN on top of one waits for it: Docker would otherwise
+/// unpack the same layer twice at once.
+static IMPORTS: Mutex<Vec<(String, Arc<std::sync::OnceLock<()>>)>> = Mutex::new(Vec::new());
+
+struct Importing(Arc<std::sync::OnceLock<()>>);
+
+impl Importing {
+    fn key(daemon: Option<&str>, layers: &[Blob]) -> String {
+        std::iter::once(daemon.unwrap_or("")).chain(layers.iter().map(|b| b.digest.as_str())).collect::<Vec<_>>().join("\n")
+    }
+
+    fn start(daemon: Option<&str>, s: &State) -> Self {
+        let done = Arc::<std::sync::OnceLock<()>>::default();
+        IMPORTS.lock().unwrap().push((Self::key(daemon, &s.layers), done.clone()));
+        Importing(done)
+    }
+
+    fn wait(daemon: Option<&str>, s: &State) {
+        let key = Self::key(daemon, &s.layers) + "\n";
+        let below: Vec<_> = IMPORTS.lock().unwrap().iter()
+            .filter(|(k, _)| key.starts_with(&format!("{k}\n"))).map(|(_, done)| done.clone()).collect();
+        for done in below { done.wait(); }
+    }
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        IMPORTS.lock().unwrap().retain(|(_, done)| !Arc::ptr_eq(done, &self.0));
+        let _ = self.0.set(());
+    }
+}
+
 fn load_state(s: &State, daemon: Option<&str>) -> Result<Option<String>> {
+    Importing::wait(daemon, s);
     let _lock = lock_load(&s.key);
     let tag = format!("imgbuild-state:{}", &s.key[..s.key.len().min(40)]);
     if docker_cache::command(daemon).args(["image", "inspect", "--format", "-", &tag]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
@@ -3994,7 +4029,7 @@ fn load_state(s: &State, daemon: Option<&str>) -> Result<Option<String>> {
     import_state(s, daemon, tag, s.layers.len())
 }
 
-// Docker accepts omitted layers it already has and names the first missing file in its error.
+// Docker accepts omitted layers it already has and names the first missing one in its error.
 fn import_state(s: &State, daemon: Option<&str>, tag: String, mut from: usize) -> Result<Option<String>> {
     // Docker's prune age is the image's creation time. The build's reproducible timestamp is not its cache age.
     let mut cfg = s.cfg.clone();
@@ -4004,39 +4039,44 @@ fn import_state(s: &State, daemon: Option<&str>, tag: String, mut from: usize) -
     loop {
         let files: Vec<Option<PathBuf>> = s.layers.iter().enumerate().map(|(i, b)| (i >= from).then(|| b.local.clone()
             .or_else(|| blobs.as_ref().map(|d| d.join(b.digest.trim_start_matches("sha256:"))).filter(|p| p.is_file()))).flatten()).collect();
-        let err = match docker_load(daemon, &tag, &cfg, &files)? {
+        match docker_load(daemon, &tag, &cfg, &s.layers, &files)? {
             None => {
                 if std::env::var_os("IMGBUILD_TRACE").is_some() {
                     eprintln!("  trace load: {} of {} layer files", files.iter().flatten().count(), files.len());
                 }
                 return Ok(Some(tag));
             }
-            Some(e) => e,
-        };
-        match err.split("absent/").nth(1).and_then(|r| r.split(".tar").next()).and_then(|n| n.parse::<usize>().ok()) {
             Some(n) if n < from => from = n,
-            _ => return Ok(None),
+            Some(_) => return Ok(None),
         }
     }
 }
 
-/// Loads `cfg` as `tag` with the layer files given: None when loaded, docker's error when it lacks a
-/// layer left out.
-fn docker_load(daemon: Option<&str>, tag: &str, cfg: &Value, files: &[Option<PathBuf>]) -> Result<Option<String>> {
-    let names: Vec<String> = files.iter().enumerate().map(|(i, f)| format!("{}{i}.tar", if f.is_some() { "" } else { "absent/" })).collect();
-    let manifest = serde_json::to_vec(&json!([{"Config": "config.json", "RepoTags": [tag], "Layers": names}]))?;
-    let config = serde_json::to_vec(cfg)?;
-    let mut child = docker_cache::command(daemon).args(["load", "--quiet"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+/// Loads `cfg` as `tag` with the layer files given: None when loaded, else the first layer left out that the
+/// daemon lacks. The archive is both an OCI layout, whose left-out layers a containerd image store finds by
+/// digest, and a `docker save` archive, whose left-out layers the other stores find by diff id.
+fn docker_load(daemon: Option<&str>, tag: &str, cfg: &Value, layers: &[Blob], files: &[Option<PathBuf>]) -> Result<Option<usize>> {
+    let blob = |digest: &str| format!("blobs/sha256/{}", digest.trim_start_matches("sha256:"));
+    let names: Vec<String> = layers.iter().zip(files).enumerate()
+        .map(|(i, (l, f))| if f.is_some() { blob(&l.digest) } else { format!("absent/{i}.tar") }).collect();
+    let (config, config_digest, image) = image_bytes(cfg, layers, None);
+    let image_digest = sha(&image);
+    let manifest = serde_json::to_vec(&json!([{"Config": blob(&config_digest), "RepoTags": [tag], "Layers": names}]))?;
+    let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [{"mediaType": MANIFEST, "digest": image_digest, "size": image.len(),
+        "annotations": {"io.containerd.image.name": format!("docker.io/library/{tag}")}}]}))?;
+    let mut child = docker_cache::command(daemon).args(["load", "--quiet"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let written = (|| -> Result<()> {
         let mut t = tar::Builder::new(child.stdin.take().context("docker load stdin")?);
-        for (name, data) in [("manifest.json", &manifest), ("config.json", &config)] {
+        for (name, data) in [("oci-layout", &br#"{"imageLayoutVersion":"1.0.0"}"#[..]), ("index.json", &index), ("manifest.json", &manifest),
+            (&blob(&config_digest), &config), (&blob(&image_digest), &image)] {
             let mut hd = tar::Header::new_gnu();
             hd.set_size(data.len() as u64);
             hd.set_mode(0o644);
-            t.append_data(&mut hd, name, data.as_slice())?;
+            t.append_data(&mut hd, name, data)?;
         }
+        let mut sent = HashSet::new();
         for (f, name) in files.iter().zip(&names) {
-            if let Some(p) = f {
+            if let Some(p) = f && sent.insert(name) {
                 t.append_path_with_name(p, name)?;
             }
         }
@@ -4044,15 +4084,21 @@ fn docker_load(daemon: Option<&str>, tag: &str, cfg: &Value, files: &[Option<Pat
         Ok(())
     })();
     let out = child.wait_with_output()?;
-    if out.status.success() && written.is_ok() {
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // A containerd image store exits with 0 and tags the image even when a layer to unpack is missing.
+    let unpacked = !said.contains("Error unpacking image");
+    if out.status.success() && unpacked && written.is_ok() {
         return Ok(None);
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    // The daemon lacks a layer left out of the archive.
-    if err.contains("absent/") {
-        return Ok(Some(err.into_owned()));
+    if !unpacked {
+        docker_cache::remove_image(daemon, tag);
     }
-    bail!("docker load: {} {}", err.trim(), written.err().map(|e| format!("{e:#}")).unwrap_or_default())
+    let missing = said.split("absent/").nth(1).and_then(|r| r.split(".tar").next()).and_then(|n| n.parse().ok())
+        .or_else(|| said.split("content digest ").nth(1).and_then(|r| r.split(": not found").next()).and_then(|d| layers.iter().position(|l| l.digest == d)));
+    if let Some(n) = missing.filter(|&n| files.get(n).is_some_and(|f| f.is_none())) {
+        return Ok(Some(n));
+    }
+    bail!("docker load: {} {}", said.trim(), written.err().map(|e| format!("{e:#}")).unwrap_or_default())
 }
 
 fn used_image(daemon: Option<&str>, r: &str) {
@@ -4292,6 +4338,70 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), lock_run(&dir, "key", "waiter")).await??;
         fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a local Docker daemon"]
+    fn docker_loads_only_the_layers_it_lacks() -> Result<()> {
+        let d = std::env::temp_dir().join(format!("imgbuild-load-{}", uniq()));
+        let layer = |name: &str| -> Result<Blob> {
+            fs::create_dir_all(&d)?;
+            let file = d.join(name);
+            fs::write(&file, format!("{name} {}", uniq()))?;
+            let l = crate::layer::build(&crate::layer::Source { key: None, src: &file, dest: name, uid: 0, gid: 0, epoch: 0, exclude: &[] }, &d.join("layers"))?;
+            Ok(local_blob(l, Default::default()))
+        };
+        let layers = [layer("a")?, layer("b")?, layer("c")?];
+        let arch = arch_of(match std::env::consts::ARCH { "aarch64" => "linux/arm64", _ => "linux/amd64" }).to_string();
+        let tag = |n: &str| format!("imgbuild-test:{}-{n}", d.file_name().unwrap().to_string_lossy());
+        let load = |n: &str, layers: &[Blob], omit: usize| {
+            let cfg = with_diff_ids(&json!({"os": "linux", "architecture": arch, "config": {"Cmd": ["/none"]}}), layers);
+            let files: Vec<_> = layers.iter().enumerate().map(|(i, l)| l.local.clone().filter(|_| i >= omit)).collect();
+            docker_load(None, &tag(n), &cfg, layers, &files)
+        };
+        let exists = |n: &str| Command::new("docker").args(["image", "inspect", &tag(n)]).output().unwrap().status.success();
+        assert_eq!(load("base", &layers[..1], 1)?, Some(0));
+        assert!(!exists("base"));
+        assert_eq!(load("base", &layers[..1], 0)?, None);
+        assert_eq!(load("top", &layers, 3)?, Some(1));
+        assert!(!exists("top"));
+        assert_eq!(load("top", &layers, 1)?, None);
+        let name = format!("imgbuild-test-{}", uniq());
+        sh(Command::new("docker").args(["create", "--name", &name, &tag("top")]))?;
+        for f in ["a", "b", "c"] {
+            let out = Command::new("docker").args(["cp", &format!("{name}:/{f}"), "-"]).output()?;
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&format!("{f} {}", uniq())), "{f} is not in the image");
+        }
+        sh(Command::new("docker").args(["rm", &name]))?;
+        for n in ["top", "base"] { assert!(docker_cache::remove_image(None, &tag(n))); }
+        fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_load_waits_only_for_imports_of_layers_below_it() {
+        let state = |names: &[&str]| State {
+            layers: names.iter().map(|n| Blob { shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
+                host: String::new(), repo: String::new(), local: None, upload: None, dirs: None }).collect(),
+            cfg: Value::Null, key: String::new(),
+        };
+        let first = Importing::start(None, &state(&["base", "deps"]));
+        let second = Importing::start(None, &state(&["base", "deps"]));
+        Importing::wait(None, &state(&["base", "other"]));
+        Importing::wait(None, &state(&["other", "base", "deps"]));
+        Importing::wait(Some("remote"), &state(&["base", "deps", "src"]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            Importing::wait(None, &state(&["base", "deps", "src"]));
+            tx.send(()).unwrap();
+        });
+        let short = std::time::Duration::from_millis(100);
+        assert!(rx.recv_timeout(short).is_err());
+        drop(first);
+        assert!(rx.recv_timeout(short).is_err());
+        drop(second);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]

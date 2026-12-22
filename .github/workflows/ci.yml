@@ -25,6 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo +stable test --locked
+      - run: cargo +stable test --locked docker_loads_only_the_layers_it_lacks -- --ignored
       - run: cargo +stable build --locked
       - run: |
           bash tests/pipeline-upload.sh
