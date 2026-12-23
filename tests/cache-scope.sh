@@ -50,6 +50,10 @@ check legacy unscoped separate fresh env -u IMGBUILD_CACHE_SCOPE
 sed -i.bak 's#cp /input /cache/tag#cp /input /cache/tag 2>/dev/null || echo readonly >> /result#' "$context/Dockerfile"
 check a readonly untrusted $'end-a\nreadonly' env IMGBUILD_CACHE_SCOPE=a IMGBUILD_READONLY_CACHES="other ${root##*/}"
 check a unchanged trusted end-a env IMGBUILD_CACHE_SCOPE=a
+sed -i.bak 's#^COPY input /input#&\nCOPY input /cache/tag#' "$context/Dockerfile"
+check c seed-empty planted $'fresh\nreadonly' env IMGBUILD_CACHE_SCOPE=c IMGBUILD_READONLY_CACHES="${root##*/}"
+sed -i.bak '/^COPY input .cache/d' "$context/Dockerfile"
+check c still-empty trusted fresh env IMGBUILD_CACHE_SCOPE=c
 if env IMGBUILD_CACHE_SCOPE= "$IMGBUILD" build --dockerfile "$context/Dockerfile" --context "$context" \
   --platforms "linux/$arch" --dest "$IMGBUILD_CI_IMAGE:${root##*/}-invalid" --cache-repo "$IMGBUILD_CACHE_REPO" > "$root/invalid.log" 2>&1; then exit 1; fi
 grep -F 'IMGBUILD_CACHE_SCOPE must not be empty' "$root/invalid.log"

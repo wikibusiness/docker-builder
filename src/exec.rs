@@ -3189,7 +3189,8 @@ impl B {
             opts.extend(["--env".into(), "QEMU_CPU=neoverse-n1".into()]);
         }
         for (v, t) in mounts {
-            opts.extend(["--volume".into(), format!("{v}:{t}{}", if self.readonly_volumes.contains(v) { ":ro" } else { "" })]);
+            // Docker fills an empty volume from the image at the mount point, even when it is mounted read-only.
+            opts.extend(["--volume".into(), format!("{v}:{t}{}", if self.readonly_volumes.contains(v) { ":ro,nocopy" } else { "" })]);
         }
         // `--env NAME` takes the value from docker's own environment, so it is in no argument list or log.
         let secret_env: Vec<(String, String)> = secrets.iter().filter_map(|(src, var)| Some((var.clone(), std::env::var(src).ok().filter(|v| !v.is_empty())?))).collect();
