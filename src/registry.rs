@@ -102,6 +102,47 @@ fn short_path(p: &str) -> String {
 
 pub(crate) const CHUNK: u64 = 64 << 20;
 
+const RETRY_MS: [u64; 4] = [500, 1000, 2000, 4000];
+
+#[derive(Debug)]
+struct Refused(StatusCode, String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+async fn accepted(r: Response, what: String) -> Result<Response> {
+    let st = r.status();
+    if st.is_success() {
+        return Ok(r);
+    }
+    Err(Refused(st, format!("{what}: {st} {}", r.text().await.unwrap_or_default())).into())
+}
+
+fn transient(e: &anyhow::Error) -> bool {
+    let busy = |s: StatusCode| s.is_server_error() || matches!(s.as_u16(), 408 | 429);
+    if let Some(Refused(s, _)) = e.downcast_ref() {
+        return busy(*s);
+    }
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.status().map_or(!e.is_builder(), busy))
+}
+
+/// Repeats a whole push operation, so `f` must start over: an upload whose response was lost may already be closed.
+async fn retry<T, F: Future<Output = Result<T>>>(what: &str, f: impl Fn() -> F) -> Result<T> {
+    for ms in RETRY_MS {
+        match f().await {
+            Err(e) if transient(&e) => eprintln!("{what} failed: {e:#}; retrying in {ms} ms"),
+            r => return r,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(if cfg!(test) { 1 } else { ms })).await;
+    }
+    f().await
+}
+
 const MAX_UPLOADS: u32 = 2;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_UPLOADS as usize);
 
@@ -218,7 +259,7 @@ impl Reg {
         let mut rb = self.c.get(&realm).query(&q);
         if let Some((u, p)) = &self.creds { rb = rb.basic_auth(u, Some(p)); }
         let mut resp = rb.send().await?;
-        if !resp.status().is_success() && self.creds.is_some() {
+        if resp.status().is_client_error() && self.creds.is_some() {
             // IMGBUILD_USER is meant for our registry; public registries reject it, but serve anonymous tokens.
             resp = self.c.get(&realm).query(&q).send().await?;
         }
@@ -298,16 +339,15 @@ impl Reg {
 
     pub async fn put_manifest(&self, repo: &str, reference: &str, media_type: &str, body: Bytes) -> Result<()> {
         let url = format!("{}/v2/{repo}/manifests/{reference}", self.base);
-        let r = self.send(repo, || self.c.put(&url).header("Content-Type", media_type).body(body.clone())).await?;
-        if !r.status().is_success() {
-            bail!("PUT manifest {repo}:{reference}: {} {}", r.status(), r.text().await.unwrap_or_default());
-        }
-        Ok(())
+        retry("manifest push", || async {
+            let r = self.send(repo, || self.c.put(&url).header("Content-Type", media_type).body(body.clone())).await?;
+            accepted(r, format!("PUT manifest {repo}:{reference}")).await.map(drop)
+        }).await
     }
 
     pub async fn blob_exists(&self, repo: &str, digest: &str) -> Result<bool> {
         let url = format!("{}/v2/{repo}/blobs/{digest}", self.base);
-        Ok(self.send(repo, || self.c.head(&url)).await?.status().is_success())
+        retry("blob check", || async { Ok(self.send(repo, || self.c.head(&url)).await?.status().is_success()) }).await
     }
 
     pub async fn get_blob(&self, repo: &str, digest: &str) -> Result<Bytes> {
@@ -359,13 +399,15 @@ impl Reg {
         if size <= CHUNK {
             return self.put_blob(repo, digest, Bytes::from(tokio::fs::read(path).await?)).await;
         }
-        let mut loc = self.start_upload(repo).await?;
-        let mut f = tokio::fs::File::open(path).await?;
-        let mut off = 0;
-        while off < size {
-            self.patch_file(repo, &mut loc, &mut f, &mut off, size).await?;
-        }
-        self.finish_upload(repo, digest, loc, Bytes::new()).await
+        retry("blob push", || async {
+            let mut loc = self.start_upload(repo).await?;
+            let mut f = tokio::fs::File::open(path).await?;
+            let mut off = 0;
+            while off < size {
+                self.patch_file(repo, &mut loc, &mut f, &mut off, size).await?;
+            }
+            self.finish_upload(repo, digest, loc, Bytes::new()).await
+        }).await
     }
 
     async fn patch_file(&self, repo: &str, loc: &mut String, f: &mut tokio::fs::File, off: &mut u64, size: u64) -> Result<()> {
@@ -378,9 +420,7 @@ impl Reg {
             self.c.patch(loc.as_str()).header("Content-Type", "application/octet-stream")
                 .header("Content-Range", format!("{off}-{end}")).body(body.clone())
         }).await?;
-        if !r.status().is_success() {
-            bail!("PATCH blob {repo}: {} {}", r.status(), r.text().await.unwrap_or_default());
-        }
+        let r = accepted(r, format!("PATCH blob {repo}")).await?;
         *loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
         *off = end + 1;
         Ok(())
@@ -397,15 +437,15 @@ impl Reg {
     }
 
     pub async fn put_blob(&self, repo: &str, digest: &str, body: Bytes) -> Result<()> {
-        self.finish_upload(repo, digest, self.start_upload(repo).await?, body).await
+        retry("blob push", || async {
+            self.finish_upload(repo, digest, self.start_upload(repo).await?, body.clone()).await
+        }).await
     }
 
     async fn start_upload(&self, repo: &str) -> Result<String> {
         let url = format!("{}/v2/{repo}/blobs/uploads/", self.base);
         let r = self.send(repo, || self.c.post(&url).header("Content-Length", "0")).await?;
-        if !r.status().is_success() {
-            bail!("POST upload {repo}: {}", r.status());
-        }
+        let r = accepted(r, format!("POST upload {repo}")).await?;
         Ok(self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?))
     }
 
@@ -414,10 +454,7 @@ impl Reg {
         let put = format!("{loc}{sep}digest={digest}");
         let r = self.send(repo, || self.c.put(&put).header("Content-Type", "application/octet-stream")
             .header("Content-Length", body.len()).body(body.clone())).await?;
-        if !r.status().is_success() {
-            bail!("PUT blob {digest}: {} {}", r.status(), r.text().await.unwrap_or_default());
-        }
-        Ok(())
+        accepted(r, format!("PUT blob {digest}")).await.map(drop)
     }
 }
 
@@ -455,7 +492,58 @@ fn challenge_params(s: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::challenge_params;
+    use super::{Bytes, CHUNK, Reg, challenge_params};
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// Answers each request with the next status (0 drops the connection) and returns the methods it saw.
+    fn registry(script: &'static [u16]) -> (Reg, std::thread::JoinHandle<Vec<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reg = Reg::new(&l.local_addr().unwrap().to_string());
+        let seen = std::thread::spawn(move || script.iter().map(|status| {
+            let (mut c, _) = l.accept().unwrap();
+            let mut r = BufReader::new(c.try_clone().unwrap());
+            let (mut method, mut len) = (String::new(), 0);
+            for line in r.by_ref().lines().map(Result::unwrap).take_while(|l| !l.is_empty()) {
+                if method.is_empty() { method = line.split(' ').next().unwrap().into(); }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") { len = n.parse().unwrap(); }
+            }
+            std::io::copy(&mut r.take(len), &mut std::io::sink()).unwrap();
+            if *status > 0 {
+                write!(c, "HTTP/1.1 {status} x\r\nlocation: /up\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+            }
+            method
+        }).collect());
+        (reg, seen)
+    }
+
+    #[tokio::test]
+    async fn manifest_push_retries_only_transient_errors_and_gives_up() {
+        let put = async |script| {
+            let (reg, seen) = registry(script);
+            let ok = reg.put_manifest("a/b", "t", "m", Bytes::from("{}")).await.is_ok();
+            (ok, seen.join().unwrap().len())
+        };
+        assert_eq!(put(&[503, 0, 429, 201]).await, (true, 4));
+        assert_eq!(put(&[502; 5]).await, (false, 5));
+        for refused in [&[400], &[409], &[412], &[413]] {
+            assert_eq!(put(refused).await, (false, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_push_starts_a_new_upload_after_a_failure() {
+        let (reg, seen) = registry(&[202, 502, 503, 202, 0, 202, 201]);
+        reg.put_blob("a/b", "sha256:x", Bytes::from("data")).await.unwrap();
+        assert_eq!(seen.join().unwrap(), ["POST", "PUT", "POST", "POST", "PUT", "POST", "PUT"]);
+
+        let path = std::env::temp_dir().join(format!("imgbuild-retry-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().set_len(CHUNK + 1).unwrap();
+        let (reg, seen) = registry(&[202, 202, 503, 202, 202, 202, 201]);
+        let pushed = reg.put_blob_file("a/b", "sha256:x", &path).await;
+        std::fs::remove_file(&path).unwrap();
+        pushed.unwrap();
+        assert_eq!(seen.join().unwrap(), ["POST", "PATCH", "PATCH", "POST", "PATCH", "PATCH", "PUT"]);
+    }
 
     fn get(p: &[(String, String)], k: &str) -> String {
         p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default()
