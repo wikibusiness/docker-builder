@@ -159,7 +159,7 @@ impl Upload {
         let started = crate::exec::unix_ms();
         let task = tokio::spawn(async move {
             let _slot = slot;
-            let mut file = tokio::fs::File::from_std(file);
+            let file = std::sync::Arc::new(file);
             let mut loc = reg.start_upload(&repo).await?;
             let mut off = 0;
             let result = async {
@@ -169,7 +169,9 @@ impl Upload {
                     if off == size {
                         return reg.finish_upload(&repo, &digest.context("missing upload digest")?, loc.clone(), Bytes::new()).await;
                     }
-                    reg.patch_file(&repo, &mut loc, &mut file, &mut off, size).await?;
+                    // Whole chunks until the layer is complete, so a registry can store them as equal parts.
+                    let end = if digest.is_some() { size } else { size - (size - off) % CHUNK };
+                    reg.patch_file(&repo, &mut loc, &file, &mut off, end).await?;
                 }
             }.await;
             if result.is_err() {
@@ -393,7 +395,8 @@ impl Reg {
         Ok(())
     }
 
-    /// Uploads a file as a blob, in chunks so a multi-GB layer is never held in memory.
+    /// Uploads a file as a blob in one streamed request. The registry stores the end of each request before
+    /// it answers, so splitting a layer adds a pause per piece.
     pub async fn put_blob_file(&self, repo: &str, digest: &str, path: &Path) -> Result<()> {
         let size = tokio::fs::metadata(path).await?.len();
         if size <= CHUNK {
@@ -401,28 +404,22 @@ impl Reg {
         }
         retry("blob push", || async {
             let mut loc = self.start_upload(repo).await?;
-            let mut f = tokio::fs::File::open(path).await?;
-            let mut off = 0;
-            while off < size {
-                self.patch_file(repo, &mut loc, &mut f, &mut off, size).await?;
-            }
+            let f = std::sync::Arc::new(std::fs::File::open(path)?);
+            self.patch_file(repo, &mut loc, &f, &mut 0, size).await?;
             self.finish_upload(repo, digest, loc, Bytes::new()).await
         }).await
     }
 
-    async fn patch_file(&self, repo: &str, loc: &mut String, f: &mut tokio::fs::File, off: &mut u64, size: u64) -> Result<()> {
-        use tokio::io::AsyncReadExt;
-        let mut buf = vec![0u8; CHUNK.min(size - *off) as usize];
-        f.read_exact(&mut buf).await?;
-        let end = *off + buf.len() as u64 - 1;
-        let body = Bytes::from(buf);
+    async fn patch_file(&self, repo: &str, loc: &mut String, f: &std::sync::Arc<std::fs::File>, off: &mut u64, end: u64) -> Result<()> {
+        let start = *off;
         let r = self.send(repo, || {
             self.c.patch(loc.as_str()).header("Content-Type", "application/octet-stream")
-                .header("Content-Range", format!("{off}-{end}")).body(body.clone())
+                .header("Content-Length", end - start)
+                .header("Content-Range", format!("{start}-{}", end - 1)).body(file_body(f.clone(), start, end))
         }).await?;
         let r = accepted(r, format!("PATCH blob {repo}")).await?;
         *loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
-        *off = end + 1;
+        *off = end;
         Ok(())
     }
 
@@ -456,6 +453,25 @@ impl Reg {
             .header("Content-Length", body.len()).body(body.clone())).await?;
         accepted(r, format!("PUT blob {digest}")).await.map(drop)
     }
+}
+
+/// Bytes `start..end` of a file, read as they are sent.
+fn file_body(f: std::sync::Arc<std::fs::File>, start: u64, end: u64) -> reqwest::Body {
+    use std::os::unix::fs::FileExt;
+    reqwest::Body::wrap_stream(futures::stream::try_unfold(start, move |off| {
+        let f = f.clone();
+        async move {
+            if off == end {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let buf = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0; (end - off).min(1 << 20) as usize];
+                f.read_exact_at(&mut buf, off).map(|()| buf)
+            }).await??;
+            let next = off + buf.len() as u64;
+            Ok(Some((Bytes::from(buf), next)))
+        }
+    }))
 }
 
 use sha2::Digest;
@@ -538,11 +554,11 @@ mod tests {
 
         let path = std::env::temp_dir().join(format!("imgbuild-retry-{}", std::process::id()));
         std::fs::File::create(&path).unwrap().set_len(CHUNK + 1).unwrap();
-        let (reg, seen) = registry(&[202, 202, 503, 202, 202, 202, 201]);
+        let (reg, seen) = registry(&[202, 503, 202, 202, 201]);
         let pushed = reg.put_blob_file("a/b", "sha256:x", &path).await;
         std::fs::remove_file(&path).unwrap();
         pushed.unwrap();
-        assert_eq!(seen.join().unwrap(), ["POST", "PATCH", "PATCH", "POST", "PATCH", "PATCH", "PUT"]);
+        assert_eq!(seen.join().unwrap(), ["POST", "PATCH", "POST", "PATCH", "PUT"]);
     }
 
     fn get(p: &[(String, String)], k: &str) -> String {

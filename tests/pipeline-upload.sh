@@ -17,7 +17,8 @@ build() {
 }
 
 build cold
-test "$(grep -c 'ms PATCH ' "$root/cold.log")" = 3
+patches=$(grep -c 'ms PATCH ' "$root/cold.log")
+test "$patches" -ge 1 && test "$patches" -le 3
 awk '/^layer-timing / {sub(/^layer-timing /, ""); print}' "$root/cold.log" | jq -es '
   length == 2 and .[0].op == "build" and .[1].op == "push" and .[1].result == "ok" and
   .[0].start_unix_ms <= .[1].start_unix_ms and .[1].start_unix_ms < .[0].end_unix_ms'
@@ -27,5 +28,7 @@ test "$(grep -c 'ms PATCH ' "$root/warm.log")" = 0
 IMGBUILD_CACHE_DIR=$root/rebuilt build rebuilt
 cmp "$root/cold.digest" "$root/rebuilt.digest"
 grep -q 'ms DELETE .*/blobs/uploads/' "$root/rebuilt.log"
-IMGBUILD_CACHE_DIR=$root/other IMGBUILD_PIPELINE_UPLOAD=0 build serial
+IMGBUILD_CI_IMAGE=$IMGBUILD_CI_IMAGE-serial IMGBUILD_CACHE_REPO=$IMGBUILD_CI_IMAGE-serial-cache \
+  IMGBUILD_CACHE_DIR=$root/other IMGBUILD_PIPELINE_UPLOAD=0 build serial
 cmp "$root/cold.digest" "$root/serial.digest"
+test "$(grep -c 'ms PATCH ' "$root/serial.log")" = 1
