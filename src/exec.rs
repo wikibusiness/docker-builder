@@ -2473,7 +2473,7 @@ impl B {
         }
         let f = self.blob_file(b).await?;
         crate::prof::note(&mut sp, "uploaded");
-        let copy = self.live.clone().filter(|_| host == self.dest.host && repo == self.dest.repo).map(|live| {
+        let copy = self.live.clone().filter(|live| live.copy_layers && host == self.dest.host && repo == self.dest.repo).map(|live| {
             let (repo, digest, f) = (repo.to_string(), b.digest.clone(), f.clone());
             tokio::spawn(async move {
                 if let Err(e) = live.blob_file(&repo, &digest, &f).await {
