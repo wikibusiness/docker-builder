@@ -12,6 +12,8 @@ pub struct Live {
     urls: Vec<String>,
     c: reqwest::Client,
     auth: Option<(String, String)>,
+    /// False when the live registry is also the destination, so a layer's own upload already reaches it.
+    pub copy_layers: bool,
 }
 
 /// Every target gets the call; it succeeds if one took it, and the others' failures are printed.
@@ -32,7 +34,8 @@ impl Live {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty())
             .collect();
-        (!urls.is_empty()).then(|| Live { urls, c: reqwest::Client::new(), auth: crate::registry::creds_for(dest_host) })
+        let copy_layers = std::env::var("IMGBUILD_STREAM_LAYERS").as_deref() != Ok("0");
+        (!urls.is_empty()).then(|| Live { urls, c: reqwest::Client::new(), auth: crate::registry::creds_for(dest_host), copy_layers })
     }
 
     /// Every replica that serves pulls keeps its own copies, so each one gets them. A name that resolves to several
@@ -135,6 +138,7 @@ async fn every_address_of_every_url_is_a_target_once() {
         urls: vec!["http://127.0.0.1:5000".into(), "http://127.0.0.1:5000".into(), "http://127.0.0.2:5000/".into()],
         c: reqwest::Client::new(),
         auth: None,
+        copy_layers: true,
     };
     assert_eq!(live.targets().await, ["http://127.0.0.1:5000", "http://127.0.0.2:5000"]);
 }

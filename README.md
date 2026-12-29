@@ -53,6 +53,8 @@ With `IMGBUILD_IMAGE_VOLUME=1` as well, the builder announces an ordered series 
 
 The destination registry stays the source of truth. Live copy failures are logged and don't fail a build. Live writes use the push credentials.
 
+If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, but layers are uploaded once instead of twice. The registry must hold a pull of an announced layer until its upload finishes.
+
 ## Cache scope
 
 With a persistent `IMGBUILD_CACHE_DIR`, set `IMGBUILD_LAZY_SEEDS=1` to defer importing a whole intermediate RUN's output into Docker until a later incremental build needs it. This saves work when the inputs rarely change, but the first incremental update may take longer. Final-stage and incremental RUNs still retain Docker snapshots. A missing snapshot falls back to a full RUN.
