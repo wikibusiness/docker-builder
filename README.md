@@ -53,7 +53,7 @@ With `IMGBUILD_IMAGE_VOLUME=1` as well, the builder announces an ordered series 
 
 The destination registry stays the source of truth. Live copy failures are logged and don't fail a build. Live writes use the push credentials.
 
-If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, but layers are uploaded once instead of twice. The registry must hold a pull of an announced layer until its upload finishes.
+If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, and each layer is uploaded once, in a request that names its digest up front. The registry must pass that upload on to waiting pulls as it arrives. Layers are then sent when compression finishes, even with `IMGBUILD_PIPELINE_UPLOAD=1`, because the digest isn't known sooner.
 
 ## Cache scope
 

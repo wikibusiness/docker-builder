@@ -2044,6 +2044,8 @@ impl B {
 
     fn pipeline(&self, final_stage: bool) -> Target {
         if !final_stage || std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() != Ok("1") { return None; }
+        // The registry can only pass an upload on to waiting pulls if it knows the digest from the first byte.
+        if self.live.as_ref().is_some_and(|live| !live.copy_layers) { return None; }
         let r = self.upload_repo();
         Some((self.reg(&r.host), r.repo.clone()))
     }
@@ -2494,6 +2496,7 @@ impl B {
                     reg.put_blob_file(repo, &b.digest, &f).await
                 }
             },
+            None if dest && self.live.as_ref().is_some_and(|live| !live.copy_layers) => reg.stream_blob_file(repo, &b.digest, &f).await,
             None => reg.put_blob_file(repo, &b.digest, &f).await,
         };
         if dest {

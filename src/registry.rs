@@ -410,6 +410,16 @@ impl Reg {
         }).await
     }
 
+    /// Uploads a file in one request that names its digest up front, so the registry can serve it while it arrives.
+    pub async fn stream_blob_file(&self, repo: &str, digest: &str, path: &Path) -> Result<()> {
+        let size = tokio::fs::metadata(path).await?.len();
+        retry("blob push", || async {
+            let loc = self.start_upload(repo).await?;
+            let f = std::sync::Arc::new(std::fs::File::open(path)?);
+            self.put_upload(repo, digest, &loc, size, || file_body(f.clone(), 0, size)).await
+        }).await
+    }
+
     async fn patch_file(&self, repo: &str, loc: &mut String, f: &std::sync::Arc<std::fs::File>, off: &mut u64, end: u64) -> Result<()> {
         let start = *off;
         let r = self.send(repo, || {
@@ -447,10 +457,14 @@ impl Reg {
     }
 
     async fn finish_upload(&self, repo: &str, digest: &str, loc: String, body: Bytes) -> Result<()> {
+        self.put_upload(repo, digest, &loc, body.len() as u64, || body.clone().into()).await
+    }
+
+    async fn put_upload(&self, repo: &str, digest: &str, loc: &str, size: u64, body: impl Fn() -> reqwest::Body) -> Result<()> {
         let sep = if loc.contains('?') { '&' } else { '?' };
         let put = format!("{loc}{sep}digest={digest}");
         let r = self.send(repo, || self.c.put(&put).header("Content-Type", "application/octet-stream")
-            .header("Content-Length", body.len()).body(body.clone())).await?;
+            .header("Content-Length", size).body(body())).await?;
         accepted(r, format!("PUT blob {digest}")).await.map(drop)
     }
 }
