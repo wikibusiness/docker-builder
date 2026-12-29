@@ -29,6 +29,7 @@ jobs:
       - run: cargo +stable build --locked
       - run: |
           bash tests/pipeline-upload.sh
+          bash tests/stream-layers.sh
           bash tests/incremental.sh
           IMGBUILD_LAZY_SEEDS=1 bash tests/incremental.sh
           bash tests/duplicate-platforms.sh
