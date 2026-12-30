@@ -33,6 +33,8 @@ Set `IMGBUILD_PIPELINE_UPLOAD=1` for Dockerfile builds with large, frequently ch
 
 Set `IMGBUILD_PIPELINE_UPLOAD=stream` to send one open-ended PATCH as soon as the compressor starts producing output. The uploader reads the growing layer file and commits it with an empty PUT naming the final digest. The registry must accept PATCH without a content length. Coordinated shared copies and layers buffered entirely by the encoder use the normal completed-file path.
 
+Experimental `IMGBUILD_PIPELINE_UPLOAD=prefix` requires a registry with prefix checks and live binding. The builder asks whether the first 64 KiB of compressed output rules out a repository hit. Only an explicit negative match during compression starts a growing PATCH. Otherwise the builder waits for the full digest as usual. Once known, the builder sends the digest and size separately so a waiting pull can read the upload before commit. Prefixes never identify blobs. Concurrent publications and cross-repository mounts can still make an early transfer redundant.
+
 Small layers and local cache hits use the normal path. A local miss can send bytes for a blob already in the registry before its digest is known. Leave this off for workloads dominated by those rebuilds.
 
 ## Live staging pulls
