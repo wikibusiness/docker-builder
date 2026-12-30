@@ -150,24 +150,60 @@ static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_UPL
 pub(crate) struct Upload {
     progress: watch::Sender<(u64, bool)>,
     commit: oneshot::Sender<String>,
+    bind: Option<oneshot::Sender<(String, u64)>>,
     pub stream: bool,
     task: tokio::task::JoinHandle<Result<()>>,
     pub started: u128,
 }
 
 impl Upload {
-    pub fn start(reg: Reg, repo: String, file: std::fs::File, size: u64, stream: bool) -> Option<Self> {
+    pub fn start(reg: Reg, repo: String, file: std::fs::File, size: u64, stream: bool, prefix: Option<String>) -> Option<Self> {
         let slot = SLOTS.try_acquire().ok()?;
         let (progress, mut rx) = watch::channel((size, false));
         let (commit, digest) = oneshot::channel::<String>();
+        let late = prefix.is_some();
+        let (bind, mut binding) = oneshot::channel::<(String, u64)>();
+        let seal = late.then(|| progress.clone());
         let started = crate::exec::unix_ms();
         let task = tokio::spawn(async move {
             let _slot = slot;
+            if let Some(key) = prefix {
+                let lookup = reg.send(&repo, || reg.c.head(format!("{}/_stream/prefix/{repo}/{key}", reg.base)));
+                let absent = matches!(tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await,
+                    Ok(Ok(response)) if response.status() == StatusCode::OK
+                        && response.headers().get("ocean-prefix").is_some_and(|v| v == "absent"));
+                if !absent || !matches!(binding.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    if digest.await.is_ok() { bail!("use completed layer"); }
+                    return Ok(());
+                }
+            }
             let file = std::sync::Arc::new(file);
             let mut loc = reg.start_upload(&repo).await?;
             let result = async {
-                if stream {
-                    reg.patch_file(&repo, &mut loc, &file, 0, FileEnd::Growing(rx)).await?;
+                if let Some(seal) = seal {
+                    let id = reqwest::Url::parse(&loc)?.path().rsplit('/').next().unwrap().to_string();
+                    let url = format!("{}/_stream/bind/{repo}/{id}", reg.base);
+                    let send = async {
+                        let Ok((digest, size)) = binding.await else { drop(seal); return };
+                        let bind = async {
+                            for _ in 0..15 {
+                                let r = reg.send(&repo, || reg.c.put(&url).json(&(&digest, size))).await?;
+                                if r.status() != StatusCode::NOT_FOUND {
+                                    return accepted(r, "bind".into()).await.map(drop);
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            bail!("missing pending upload")
+                        };
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(2), bind).await;
+                        if !matches!(result, Ok(Ok(()))) { eprintln!("live binding unavailable for {digest}"); }
+                        seal.send_replace((size, true));
+                        drop(seal);
+                    };
+                    let (result, _) = tokio::join!(reg.patch_file(&repo, &mut loc, &file, 0, FileEnd::Growing(rx, true)), send);
+                    result?;
+                } else if stream {
+                    reg.patch_file(&repo, &mut loc, &file, 0, FileEnd::Growing(rx, false)).await?;
                 } else {
                     let mut off = 0;
                     loop {
@@ -187,7 +223,7 @@ impl Upload {
             }
             result
         });
-        Some(Self { progress, commit, task, started, stream })
+        Some(Self { progress, commit, bind: late.then_some(bind), task, started, stream })
     }
 
     pub async fn drain() {
@@ -197,6 +233,15 @@ impl Upload {
 
     pub fn progress(&self, size: u64, done: bool) {
         self.progress.send_replace((size, done));
+    }
+
+    pub fn seal(&mut self, digest: String, size: u64) {
+        if let Some(bind) = self.bind.take() {
+            self.progress(size, false);
+            let _ = bind.send((digest, size));
+        } else {
+            self.progress(size, true);
+        }
     }
 
     pub async fn finish(self, digest: &str, size: u64) -> Result<()> {
@@ -434,6 +479,7 @@ impl Reg {
             if let FileEnd::Fixed(n) = end {
                 req = req.header("Content-Length", n - start).header("Content-Range", format!("{start}-{}", n - 1));
             }
+            if matches!(end, FileEnd::Growing(_, true)) { req = req.header("ocean-bind", "1"); }
             req.body(file_body(f.clone(), start, end.clone()))
         }).await?;
         let r = accepted(r, format!("PATCH blob {repo}")).await?;
@@ -480,7 +526,7 @@ impl Reg {
 #[derive(Clone)]
 enum FileEnd {
     Fixed(u64),
-    Growing(watch::Receiver<(u64, bool)>),
+    Growing(watch::Receiver<(u64, bool)>, bool),
 }
 
 fn file_body(f: Arc<std::fs::File>, start: u64, limit: FileEnd) -> reqwest::Body {
@@ -490,8 +536,8 @@ fn file_body(f: Arc<std::fs::File>, start: u64, limit: FileEnd) -> reqwest::Body
         async move {
             let end = match &mut limit {
                 FileEnd::Fixed(n) => *n,
-                FileEnd::Growing(rx) if rx.has_changed().is_err() => off,
-                FileEnd::Growing(rx) => rx.wait_for(|(n, done)| *n > off || *done).await.map_or(off, |p| p.0),
+                FileEnd::Growing(rx, _) if rx.has_changed().is_err() => off,
+                FileEnd::Growing(rx, _) => rx.wait_for(|(n, done)| *n > off || *done).await.map_or(off, |p| p.0),
             };
             if off == end {
                 return Ok::<_, std::io::Error>(None);
@@ -542,6 +588,17 @@ fn challenge_params(s: &str) -> Vec<(String, String)> {
 mod tests {
     use super::{Bytes, CHUNK, Reg, challenge_params};
     use std::io::{BufRead, BufReader, Read, Write};
+
+    #[tokio::test]
+    async fn prefix_requires_an_explicit_miss_before_sending_layer_bytes() {
+        for script in [&[200u16][..], &[404], &[503]] {
+            let (reg, seen) = registry(script);
+            let f = std::fs::File::open("Cargo.toml").unwrap();
+            let upload = super::Upload::start(reg, "a/b".into(), f, 1, true, Some(crate::sha(b"prefix"))).unwrap();
+            assert!(upload.finish(&crate::sha(b"x"), 1).await.is_err());
+            assert_eq!(seen.join().unwrap(), ["HEAD"]);
+        }
+    }
 
     /// Answers each request with the next status (0 drops the connection) and returns the methods it saw.
     fn registry(script: &'static [u16]) -> (Reg, std::thread::JoinHandle<Vec<String>>) {

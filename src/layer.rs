@@ -19,6 +19,7 @@ pub(crate) type Target = Option<(Reg, String, bool)>;
 struct Hashing {
     inner: BufWriter<File>,
     target: Target,
+    prefix: bool,
     tmp: PathBuf,
     upload: Option<Upload>,
     h: Sha256,
@@ -28,13 +29,21 @@ struct Hashing {
 impl Write for Hashing {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(b)?;
-        self.h.update(&b[..n]);
         let before = self.n;
         self.n += n as u64;
+        let mut prefix = None;
+        if self.prefix && before < PREFIX_BYTES && self.n >= PREFIX_BYTES {
+            let at = (PREFIX_BYTES - before) as usize;
+            self.h.update(&b[..at]);
+            prefix = Some(format!("sha256:{}", hex::encode(self.h.clone().finalize())));
+            self.h.update(&b[at..n]);
+        } else {
+            self.h.update(&b[..n]);
+        }
         let chunk = before / CHUNK != self.n / CHUNK;
-        if let Some((reg, repo, stream)) = self.target.take_if(|(_, _, stream)| *stream || chunk) {
+        if let Some((reg, repo, stream)) = self.target.take_if(|(_, _, stream)| (*stream || chunk) && (!self.prefix || prefix.is_some())) {
             self.inner.flush()?;
-            self.upload = File::open(&self.tmp).ok().and_then(|f| Upload::start(reg, repo, f, self.n, stream));
+            self.upload = File::open(&self.tmp).ok().and_then(|f| Upload::start(reg, repo, f, self.n, stream, prefix));
         } else if let Some(upload) = &self.upload && (upload.stream || chunk) {
             self.inner.flush()?;
             upload.progress(self.n, false);
@@ -148,11 +157,14 @@ pub(crate) fn start_layer(out_dir: &Path) -> Result<(PathBuf, LayerTar)> {
     start_layer_as(out_dir, false, None)
 }
 
+const PREFIX_BYTES: u64 = 64 << 10;
+
 pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, target: Target) -> Result<(PathBuf, LayerTar)> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(out_dir)?;
     let tmp = out_dir.join(format!(".tmp-{}-{}", crate::exec::uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let file = Hashing { tmp: tmp.clone(), target, upload: None, inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), h: Sha256::new(), n: 0 };
+    let prefix = target.is_some() && std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() == Ok("prefix");
+    let file = Hashing { tmp: tmp.clone(), target, prefix, upload: None, inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), h: Sha256::new(), n: 0 };
     let mut enc = zstd::Encoder::new(file, 3)?;
     enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
     let plain = match plain && std::env::var("IMGBUILD_NO_PLAIN").map_or(true, |v| v.is_empty() || v == "0") {
@@ -170,8 +182,8 @@ pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<
     file.flush()?;
     let digest = hex::encode(file.h.clone().finalize());
     let size = file.n;
-    let upload = file.upload.take();
-    if let Some(u) = &upload && u.stream { u.progress(size, true); }
+    let mut upload = file.upload.take();
+    if let Some(u) = &mut upload && u.stream { u.seal(format!("sha256:{digest}"), size); }
     drop(file);
     let path = out_dir.join(&digest);
     if let Some(mut p) = plain {

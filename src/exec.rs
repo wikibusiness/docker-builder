@@ -2045,7 +2045,7 @@ impl B {
     fn pipeline(&self, final_stage: bool) -> Target {
         if !final_stage { return None; }
         let stream = match std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() {
-            Ok("stream") => true,
+            Ok("stream" | "prefix") => true,
             Ok("1") if self.live.as_ref().is_none_or(|live| live.copy_layers) => false,
             _ => return None,
         };
