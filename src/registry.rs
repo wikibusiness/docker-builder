@@ -5,6 +5,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tokio::sync::{oneshot, watch};
 
 pub const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -147,32 +148,38 @@ const MAX_UPLOADS: u32 = 2;
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_UPLOADS as usize);
 
 pub(crate) struct Upload {
-    progress: tokio::sync::watch::Sender<(u64, Option<String>)>,
+    progress: watch::Sender<(u64, bool)>,
+    commit: oneshot::Sender<String>,
+    pub stream: bool,
     task: tokio::task::JoinHandle<Result<()>>,
     pub started: u128,
 }
 
 impl Upload {
-    pub fn start(reg: Reg, repo: String, file: std::fs::File, size: u64) -> Option<Self> {
+    pub fn start(reg: Reg, repo: String, file: std::fs::File, size: u64, stream: bool) -> Option<Self> {
         let slot = SLOTS.try_acquire().ok()?;
-        let (progress, mut rx) = tokio::sync::watch::channel((size, None::<String>));
+        let (progress, mut rx) = watch::channel((size, false));
+        let (commit, digest) = oneshot::channel::<String>();
         let started = crate::exec::unix_ms();
         let task = tokio::spawn(async move {
             let _slot = slot;
             let file = std::sync::Arc::new(file);
             let mut loc = reg.start_upload(&repo).await?;
-            let mut off = 0;
             let result = async {
-                loop {
-                    rx.has_changed()?;
-                    let (size, digest) = rx.wait_for(|(n, digest)| *n >= off + CHUNK || digest.is_some()).await?.clone();
-                    if off == size {
-                        return reg.finish_upload(&repo, &digest.context("missing upload digest")?, loc.clone(), Bytes::new()).await;
+                if stream {
+                    reg.patch_file(&repo, &mut loc, &file, 0, FileEnd::Growing(rx)).await?;
+                } else {
+                    let mut off = 0;
+                    loop {
+                        rx.has_changed()?;
+                        let (size, done) = *rx.wait_for(|(n, done)| *n >= off + CHUNK || *done).await?;
+                        let end = if done { size } else { size - (size - off) % CHUNK };
+                        if off < end { reg.patch_file(&repo, &mut loc, &file, off, FileEnd::Fixed(end)).await?; }
+                        if done { break; }
+                        off = end;
                     }
-                    // Whole chunks until the layer is complete, so a registry can store them as equal parts.
-                    let end = if digest.is_some() { size } else { size - (size - off) % CHUNK };
-                    reg.patch_file(&repo, &mut loc, &file, &mut off, end).await?;
                 }
+                reg.finish_upload(&repo, &digest.await?, loc.clone(), Bytes::new()).await
             }.await;
             if result.is_err() {
                 let cancel = reg.send(&repo, || reg.c.delete(&loc));
@@ -180,7 +187,7 @@ impl Upload {
             }
             result
         });
-        Some(Self { progress, task, started })
+        Some(Self { progress, commit, task, started, stream })
     }
 
     pub async fn drain() {
@@ -188,12 +195,13 @@ impl Upload {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), SLOTS.acquire_many(MAX_UPLOADS)).await;
     }
 
-    pub fn progress(&self, size: u64) {
-        self.progress.send_replace((size, None));
+    pub fn progress(&self, size: u64, done: bool) {
+        self.progress.send_replace((size, done));
     }
 
     pub async fn finish(self, digest: &str, size: u64) -> Result<()> {
-        self.progress.send_replace((size, Some(digest.to_string())));
+        if !self.stream { self.progress(size, true); }
+        let _ = self.commit.send(digest.to_string());
         self.task.await?
     }
 }
@@ -405,7 +413,7 @@ impl Reg {
         retry("blob push", || async {
             let mut loc = self.start_upload(repo).await?;
             let f = std::sync::Arc::new(std::fs::File::open(path)?);
-            self.patch_file(repo, &mut loc, &f, &mut 0, size).await?;
+            self.patch_file(repo, &mut loc, &f, 0, FileEnd::Fixed(size)).await?;
             self.finish_upload(repo, digest, loc, Bytes::new()).await
         }).await
     }
@@ -416,20 +424,20 @@ impl Reg {
         retry("blob push", || async {
             let loc = self.start_upload(repo).await?;
             let f = std::sync::Arc::new(std::fs::File::open(path)?);
-            self.put_upload(repo, digest, &loc, size, || file_body(f.clone(), 0, size)).await
+            self.put_upload(repo, digest, &loc, size, || file_body(f.clone(), 0, FileEnd::Fixed(size))).await
         }).await
     }
 
-    async fn patch_file(&self, repo: &str, loc: &mut String, f: &std::sync::Arc<std::fs::File>, off: &mut u64, end: u64) -> Result<()> {
-        let start = *off;
+    async fn patch_file(&self, repo: &str, loc: &mut String, f: &Arc<std::fs::File>, start: u64, end: FileEnd) -> Result<()> {
         let r = self.send(repo, || {
-            self.c.patch(loc.as_str()).header("Content-Type", "application/octet-stream")
-                .header("Content-Length", end - start)
-                .header("Content-Range", format!("{start}-{}", end - 1)).body(file_body(f.clone(), start, end))
+            let mut req = self.c.patch(loc.as_str()).header("Content-Type", "application/octet-stream");
+            if let FileEnd::Fixed(n) = end {
+                req = req.header("Content-Length", n - start).header("Content-Range", format!("{start}-{}", n - 1));
+            }
+            req.body(file_body(f.clone(), start, end.clone()))
         }).await?;
         let r = accepted(r, format!("PATCH blob {repo}")).await?;
         *loc = self.abs(r.headers().get("location").and_then(|v| v.to_str().ok()).context("no location")?);
-        *off = end;
         Ok(())
     }
 
@@ -469,12 +477,22 @@ impl Reg {
     }
 }
 
-/// Bytes `start..end` of a file, read as they are sent.
-fn file_body(f: std::sync::Arc<std::fs::File>, start: u64, end: u64) -> reqwest::Body {
+#[derive(Clone)]
+enum FileEnd {
+    Fixed(u64),
+    Growing(watch::Receiver<(u64, bool)>),
+}
+
+fn file_body(f: Arc<std::fs::File>, start: u64, limit: FileEnd) -> reqwest::Body {
     use std::os::unix::fs::FileExt;
-    reqwest::Body::wrap_stream(futures::stream::try_unfold(start, move |off| {
+    reqwest::Body::wrap_stream(futures::stream::try_unfold((start, limit), move |(off, mut limit)| {
         let f = f.clone();
         async move {
+            let end = match &mut limit {
+                FileEnd::Fixed(n) => *n,
+                FileEnd::Growing(rx) if rx.has_changed().is_err() => off,
+                FileEnd::Growing(rx) => rx.wait_for(|(n, done)| *n > off || *done).await.map_or(off, |p| p.0),
+            };
             if off == end {
                 return Ok::<_, std::io::Error>(None);
             }
@@ -483,7 +501,7 @@ fn file_body(f: std::sync::Arc<std::fs::File>, start: u64, end: u64) -> reqwest:
                 f.read_exact_at(&mut buf, off).map(|()| buf)
             }).await??;
             let next = off + buf.len() as u64;
-            Ok(Some((Bytes::from(buf), next)))
+            Ok(Some((Bytes::from(buf), (next, limit))))
         }
     }))
 }

@@ -31,6 +31,8 @@ For concurrent builds in different repositories on one registry, set `IMGBUILD_S
 
 Set `IMGBUILD_PIPELINE_UPLOAD=1` for Dockerfile builds with large, frequently changing final-stage layers. As a new COPY or RUN layer is compressed, imgbuild sends whole multiples of 64 MiB to the registry as they become ready, at most two layers at once. A finished layer goes in one streamed request. The registry commits the blob only after compression finishes and the usual existence and mount checks miss. A failed transfer retries from the completed file. With no node cache, the first upload goes to the cache repository.
 
+Set `IMGBUILD_PIPELINE_UPLOAD=stream` to send one open-ended PATCH as soon as the compressor starts producing output. The uploader reads the growing layer file and commits it with an empty PUT naming the final digest. The registry must accept PATCH without a content length. Coordinated shared copies and layers buffered entirely by the encoder use the normal completed-file path.
+
 Small layers and local cache hits use the normal path. A local miss can send bytes for a blob already in the registry before its digest is known. Leave this off for workloads dominated by those rebuilds.
 
 ## Live staging pulls
@@ -53,7 +55,7 @@ With `IMGBUILD_IMAGE_VOLUME=1` as well, the builder announces an ordered series 
 
 The destination registry stays the source of truth. Live copy failures are logged and don't fail a build. Live writes use the push credentials.
 
-If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, and each layer is uploaded once, in a request that names its digest up front. The registry must pass that upload on to waiting pulls as it arrives. Layers are then sent when compression finishes, even with `IMGBUILD_PIPELINE_UPLOAD=1`, because the digest isn't known sooner.
+If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, and each layer is uploaded once, in a request that names its digest up front. The registry must pass that upload on to waiting pulls as it arrives. This waits for compression to finish, even with `IMGBUILD_PIPELINE_UPLOAD=1`, because the digest isn't known sooner. With `IMGBUILD_PIPELINE_UPLOAD=stream`, the builder can start sending sooner instead, but pulls of those layers wait for the registry to commit them.
 
 ## Cache scope
 
