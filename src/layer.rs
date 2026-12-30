@@ -14,7 +14,7 @@ pub struct Layer {
     pub upload: Option<Upload>,
 }
 
-pub(crate) type Target = Option<(Reg, String)>;
+pub(crate) type Target = Option<(Reg, String, bool)>;
 
 struct Hashing {
     inner: BufWriter<File>,
@@ -31,13 +31,13 @@ impl Write for Hashing {
         self.h.update(&b[..n]);
         let before = self.n;
         self.n += n as u64;
-        if before / CHUNK != self.n / CHUNK && (self.target.is_some() || self.upload.is_some()) {
+        let chunk = before / CHUNK != self.n / CHUNK;
+        if let Some((reg, repo, stream)) = self.target.take_if(|(_, _, stream)| *stream || chunk) {
             self.inner.flush()?;
-            if let Some((reg, repo)) = self.target.take() {
-                self.upload = File::open(&self.tmp).ok().and_then(|f| Upload::start(reg, repo, f, self.n));
-            } else if let Some(upload) = &self.upload {
-                upload.progress(self.n);
-            }
+            self.upload = File::open(&self.tmp).ok().and_then(|f| Upload::start(reg, repo, f, self.n, stream));
+        } else if let Some(upload) = &self.upload && (upload.stream || chunk) {
+            self.inner.flush()?;
+            upload.progress(self.n, false);
         }
         Ok(n)
     }
@@ -163,12 +163,15 @@ pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, target: Target) -> Res
 }
 
 pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<Layer> {
-    let (diff_id, Tee { enc, plain }) = b.into_inner()?.finish()?;
+    let (diff_id, Tee { mut enc, plain }) = b.into_inner()?.finish()?;
+    // Layers that fit in the encoder have no compression left to overlap.
+    enc.get_mut().target.take_if(|(_, _, stream)| *stream);
     let mut file = enc.finish()?;
     file.flush()?;
     let digest = hex::encode(file.h.clone().finalize());
     let size = file.n;
     let upload = file.upload.take();
+    if let Some(u) = &upload && u.stream { u.progress(size, true); }
     drop(file);
     let path = out_dir.join(&digest);
     if let Some(mut p) = plain {

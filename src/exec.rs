@@ -2043,11 +2043,14 @@ impl B {
     }
 
     fn pipeline(&self, final_stage: bool) -> Target {
-        if !final_stage || std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() != Ok("1") { return None; }
-        // The registry can only pass an upload on to waiting pulls if it knows the digest from the first byte.
-        if self.live.as_ref().is_some_and(|live| !live.copy_layers) { return None; }
+        if !final_stage { return None; }
+        let stream = match std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() {
+            Ok("stream") => true,
+            Ok("1") if self.live.as_ref().is_none_or(|live| live.copy_layers) => false,
+            _ => return None,
+        };
         let r = self.upload_repo();
-        Some((self.reg(&r.host), r.repo.clone()))
+        Some((self.reg(&r.host), r.repo.clone(), stream))
     }
 
     fn platform_vars(&self, tp: &str) -> BTreeMap<String, String> {
@@ -2488,16 +2491,22 @@ impl B {
             eprintln!("live upload: start {}", b.digest);
         }
         let started = upload.as_ref().map_or_else(unix_ms, |u| u.started);
+        let from_file = || async {
+            if dest && self.live.as_ref().is_some_and(|live| !live.copy_layers) {
+                reg.stream_blob_file(repo, &b.digest, &f).await
+            } else {
+                reg.put_blob_file(repo, &b.digest, &f).await
+            }
+        };
         let pushed = match upload {
             Some(u) => match u.finish(&b.digest, b.size).await {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     eprintln!("pipelined upload failed for {}: {e:#}; retrying from file", b.digest);
-                    reg.put_blob_file(repo, &b.digest, &f).await
+                    from_file().await
                 }
             },
-            None if dest && self.live.as_ref().is_some_and(|live| !live.copy_layers) => reg.stream_blob_file(repo, &b.digest, &f).await,
-            None => reg.put_blob_file(repo, &b.digest, &f).await,
+            None => from_file().await,
         };
         if dest {
             self.layer_timing("push", None, started, std::slice::from_ref(b), if pushed.is_ok() { "ok" } else { "error" });
@@ -3036,7 +3045,8 @@ impl B {
         let groups = if !ctx && all.len() >= 1500 {
             split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
         } else { vec![all] };
-        let target = self.pipeline(final_stage);
+        let shared = ctx && self.coordinator.as_ref().is_some_and(|c| c.matches(sources));
+        let target = self.pipeline(final_stage).filter(|(_, _, stream)| !*stream || !shared);
         let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
             Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g)))
