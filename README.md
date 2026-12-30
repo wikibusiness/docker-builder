@@ -25,6 +25,12 @@ To skip unpacking a Git archive, pipe `git archive --format=tar HEAD` into the b
 
 Use a separate `--work` directory per concurrent invocation. Only build Dockerfiles you trust.
 
+## Python dependency layers
+
+In the final stage, a single, non-glob `COPY --from=<stage>` of at least 1,500 entries automatically separates up to eight large Python packages under `site-packages`. Each gets its own layer if its files total at least 8 MiB before compression, excluding `.pyc` files. Bytecode stays with the remaining files because identical installs can produce different bytecode. No Dockerfile changes or package lists are needed.
+
+Identical layers can be reused across images with the same destination paths, file metadata and contents. More layers mean more registry requests. Cross-repository mounts still need a known source and registry permission; separate builders without a shared cache may upload the same layer independently. Set `IMGBUILD_SPLIT=0` to keep one layer per copy, or an integer of 2 or more for the existing fixed package hash buckets instead.
+
 ## Pipelined uploads
 
 For concurrent builds in different repositories on one registry, set `IMGBUILD_SHARED_COPY` to an exact context source operand (including any trailing `/.`), plus `IMGBUILD_COORDINATOR_URL`, `IMGBUILD_COORDINATOR_TOKEN` and `IMGBUILD_COORDINATOR_WORKER`. The trusted job endpoint receives bearer-authenticated JSON POSTs with `worker`, `digest` and `action`. For `claim`, reply 204 to elect the uploader or 200 with `{"from":"project/repository"}` once uploaded. The uploader posts `ready` or `failed`. Scope claims to a build group and registry, expire abandoned claims and derive the source repository from the authenticated job. Only final context layers from 256 KiB to under 64 MiB with no upload in progress participate, after ordinary reuse checks. A timeout, unsupported response or failed mount falls back to the normal upload.

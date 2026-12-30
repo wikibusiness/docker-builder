@@ -621,6 +621,42 @@ fn pkg_key(path: &str) -> Option<String> {
     Some(name[..cut].to_lowercase().replace('-', "_"))
 }
 
+fn split_large_packages(all: Vec<Entry>) -> Vec<Vec<Entry>> {
+    let package = |e: &Entry| if e.path.ends_with(".pyc") { None } else { pkg_key(&e.path) };
+    let mut sizes = BTreeMap::<String, u64>::new();
+    for e in &all {
+        if let Kind::Slice(_, _, len) = &e.kind && let Some(key) = package(e) {
+            *sizes.entry(key).or_default() += len;
+        }
+    }
+    let mut large: Vec<_> = sizes.into_iter().filter(|(_, bytes)| *bytes >= 8 << 20).collect();
+    large.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    large.truncate(8);
+    if large.is_empty() { return vec![all]; }
+    package_layers(all, |e| package(e).and_then(|k| large.iter().position(|(name, _)| *name == k)).unwrap_or(large.len()))
+}
+
+fn package_layers(all: Vec<Entry>, bucket: impl Fn(&Entry) -> usize) -> Vec<Vec<Entry>> {
+    let mut linked = HashMap::new();
+    let mut groups: BTreeMap<usize, Vec<Entry>> = BTreeMap::new();
+    let mut dirs = HashMap::new();
+    for e in all {
+        let mut i = bucket(&e);
+        if let Kind::Slice(p, off, _) = &e.kind {
+            // Tar hard links cannot point into another layer.
+            i = *linked.entry((Arc::as_ptr(p), *off)).or_insert(i);
+        }
+        if matches!(e.kind, Kind::Dir) { dirs.insert(e.path.clone(), e.clone()); }
+        groups.entry(i).or_default().push(e);
+    }
+    for g in groups.values_mut() {
+        for parent in missing_parents(g, "") {
+            if let Some(dir) = dirs.get(&parent) { g.push(dir.clone()); }
+        }
+    }
+    groups.into_values().collect()
+}
+
 /// Compiled files hash apart from their package's other files: a few `.pyc` differ between identical installs
 /// (set constants marshal in hash-seed order), and that would otherwise re-push the package's whole bucket.
 /// Splits one big COPY layer into up to `n + 1` layers by Python package, so that changing one dependency
@@ -631,22 +667,10 @@ fn split_by_package(all: Vec<Entry>, n: usize) -> Vec<Vec<Entry>> {
     if n < 2 || !all.iter().any(|e| pkg_key(&e.path).is_some()) {
         return vec![all];
     }
-    let dirs: HashMap<String, Entry> = all.iter().filter(|e| matches!(e.kind, Kind::Dir)).map(|e| (e.path.clone(), e.clone())).collect();
-    let mut buckets: BTreeMap<usize, Vec<Entry>> = BTreeMap::new();
-    for e in all {
-        let b = match pkg_key(&e.path) {
-            Some(k) => usize::from_str_radix(&h(&[&k, if e.path.ends_with(".pyc") { "pyc" } else { "" }])[..8], 16).unwrap_or(0) % n,
-            None if matches!(e.kind, Kind::Dir) => continue,
-            None => n,
-        };
-        buckets.entry(b).or_default().push(e);
-    }
-    for b in buckets.values_mut() {
-        for parent in missing_parents(b, "") {
-            if let Some(dir) = dirs.get(&parent) { b.push(dir.clone()); }
-        }
-    }
-    buckets.into_values().collect()
+    package_layers(all, |e| match pkg_key(&e.path) {
+        Some(k) => usize::from_str_radix(&h(&[&k, if e.path.ends_with(".pyc") { "pyc" } else { "" }])[..8], 16).unwrap_or(0) % n,
+        None => n,
+    })
 }
 
 /// A timestamp-checked `.pyc` records its source's mtime (header bytes 8..12), which for a fresh install is the
@@ -1836,6 +1860,7 @@ struct Blob {
     repo: String,
     local: Option<PathBuf>,
     shared_copy: bool,
+    continues_copy: bool,
     upload: Option<Arc<Mutex<Option<crate::registry::Upload>>>>,
     /// directories in the layer, when known without reading it
     dirs: Option<Dirs>,
@@ -1899,7 +1924,7 @@ struct Step {
     /// found in one lookup
     ikey: String,
     text: String,
-    /// content key of what a context COPY reads
+    /// Context content key or COPY --from layer layout.
     extra: String,
     cfg: Value,
     op: Op,
@@ -1985,6 +2010,7 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
         let mut d = json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size});
         if key.is_some() {
             d["annotations"] = json!({"imgbuild.diff_id": l.diff_id});
+            if l.continues_copy { d["annotations"]["imgbuild.continues_copy"] = json!("1"); }
             if let Some(dirs) = &l.dirs { d["annotations"]["imgbuild.dirs"] = json!(dirs_json(dirs)); }
         }
         d
@@ -1993,7 +2019,7 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
 }
 
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
-    Blob { shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
+    Blob { shared_copy: false, continues_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
 }
 
 fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
@@ -2005,6 +2031,7 @@ fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Bl
         size: l["size"].as_u64().unwrap_or(0),
         media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
         host: source.host.clone(), repo: source.repo.clone(), local: None, shared_copy: false, upload: None, dirs: dirs_from(l),
+        continues_copy: l["annotations"]["imgbuild.continues_copy"] == "1",
     })).collect()
 }
 /// The literal leading directories of a source path, before any glob.
@@ -2015,6 +2042,22 @@ fn prefix(s: &str) -> String {
 fn with_diff_ids(cfg: &Value, layers: &[Blob]) -> Value {
     let mut c = cfg.clone();
     c["rootfs"] = json!({"type": "layers", "diff_ids": layers.iter().map(|l| l.diff_id.clone()).collect::<Vec<_>>()});
+    // Plans have one history record per instruction. OCI needs one non-empty record per diff ID.
+    if layers.iter().any(|b| b.continues_copy) && let Some(history) = c.get_mut("history").and_then(Value::as_array_mut)
+        && history.iter().filter(|h| h["empty_layer"] != true).count() == layers.iter().filter(|b| !b.continues_copy).count()
+    {
+        let mut i = 0;
+        for h in std::mem::take(history) {
+            if h["empty_layer"] != true {
+                i += 1;
+                while layers.get(i).is_some_and(|b| b.continues_copy) {
+                    history.push(h.clone());
+                    i += 1;
+                }
+            }
+            history.push(h);
+        }
+    }
     c
 }
 
@@ -2290,6 +2333,12 @@ impl B {
                         if std::env::var_os("IMGBUILD_TRACE").is_some() {
                             eprintln!("  trace context {list:?}: {:.1}ms", t.elapsed().as_secs_f64() * 1e3);
                         }
+                    } else {
+                        extra = match std::env::var("IMGBUILD_SPLIT") {
+                            Ok(n) => n.parse::<usize>().unwrap_or(0).to_string(),
+                            Err(_) if idx == self.target && matches!(src, Src::Stage(_)) && list.len() == 1 && !is_glob(&list[0]) => "python-v1".into(),
+                            _ => String::new(),
+                        };
                     }
                     let flags = [from.as_ref().map(|f| format!("--from={f} ")), chown.as_ref().map(|(u, g)| if g.is_empty() { format!("--chown={u} ") } else { format!("--chown={u}:{g} ") }), chmod.map(|m| format!("--chmod={m:o} "))];
                     text = format!("{} {}{} {}", ins.cmd, flags.into_iter().flatten().collect::<String>(), list.join(" "), dest);
@@ -2332,8 +2381,8 @@ impl B {
             };
             cfg["history"].as_array_mut().unwrap().push(json!({"created": created, "created_by": text, "comment": "imgbuild", "empty_layer": matches!(op, Op::Config)}));
             let input = match &op {
-                Op::Copy { src: Src::Stage(j), .. } => self.plan(*j, tp).await?.ikey.clone(),
-                Op::Copy { src: Src::Image(r), .. } => self.image(r, tp).await?.key,
+                Op::Copy { src: Src::Stage(j), .. } => h(&[&self.plan(*j, tp).await?.ikey, &extra]),
+                Op::Copy { src: Src::Image(r), .. } => h(&[&self.image(r, tp).await?.key, &extra]),
                 _ => extra.clone(),
             };
             ikey = h(&["input", &ikey, &sp, &text, &input]);
@@ -2778,7 +2827,7 @@ impl B {
                 Op::Run { .. } => None,
             };
             let lookup = match &from {
-                Some(src) => h(&[&state.key, sp, &s.text, &src.key]),
+                Some(src) => h(&[&state.key, sp, &s.text, &src.key, &s.extra]),
                 None => h(&[&state.key, sp, &s.text]),
             };
             let mut hit = self.cache_get(&lookup).await?;
@@ -2804,7 +2853,7 @@ impl B {
                         state.key = lookup.clone();
                     }
                     (Op::Copy { src, sources, dest, chown, chmod }, Some(from)) => {
-                        let seed_key = h(&["copy-seed", &state.key, sp, &s.text]);
+                        let seed_key = h(&["copy-seed", &state.key, sp, &s.text, &s.extra]);
                         let tc = Instant::now();
                         let source = async {
                             if matches!(src, Src::Image(_)) { self.materialize(&from, &wanted[src]).await.map(Some) }
@@ -3034,12 +3083,18 @@ impl B {
         let work = scratch(&self.o.work).join("layers");
         let mut sp = crate::prof::span("layer-write", || format!("{} entries", all.len()));
         let groups = if !ctx && all.len() >= 1500 {
-            split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            if step.extra == "python-v1" && state.layers.len() < 110 {
+                split_large_packages(all)
+            } else {
+                split_by_package(all, step.extra.parse().unwrap_or(0))
+            }
         } else { vec![all] };
         let target = self.pipeline(final_stage);
-        let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
+        let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().enumerate().map(|(i, mut g)| {
             canonical(&mut g, epoch);
-            Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g)))
+            let mut blob = local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g));
+            blob.continues_copy = i != 0;
+            Ok(blob)
         }).collect::<Result<_>>()).await??;
         let size = out.iter().map(|b| b.size).sum::<u64>();
         crate::prof::note(&mut sp, &format!("{:.1} MB in {} layers", size as f64 / 1e6, out.len()));
@@ -3856,6 +3911,7 @@ fn save_local_step(s: &State, keys: &[String]) -> Result<()> {
     let mut layers = vec![];
     for b in &s.layers {
         let mut l = json!({"digest": b.digest, "diff_id": b.diff_id, "size": b.size, "media_type": b.media_type, "host": b.host, "repo": b.repo});
+        if b.continues_copy { l["continues_copy"] = json!(true); }
         if let Some(p) = &b.local {
             let dst = blobs.join(b.digest.trim_start_matches("sha256:"));
             if !dst.exists() {
@@ -3920,7 +3976,7 @@ fn local_step_inner(key: &str) -> Option<State> {
             _ => None,
         };
         let dirs = l["dirs"].as_str().and_then(|d| dirs_from(&json!({"annotations": {"imgbuild.dirs": d}})));
-        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, upload: None, dirs });
+        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, continues_copy: l["continues_copy"] == true, upload: None, dirs });
     }
     touch(&p);
     Some(State { layers, cfg: v["cfg"].clone(), key: v["key"].as_str()?.to_string() })
@@ -4277,6 +4333,24 @@ mod tests {
     }
 
     #[test]
+    fn split_copy_history_survives_cache_hits() -> Result<()> {
+        let source = Ref::parse("localhost/test:latest")?;
+        let ids = [json!("first"), json!("second"), json!("last")];
+        let manifest = json!({"layers": ids.iter().map(|d| json!({"digest": d, "size": 1})).collect::<Vec<_>>()});
+        let mut layers = remote_layers(&source, &manifest, &ids)?;
+        layers[1].continues_copy = true;
+        let cfg = json!({"history": [{"created_by":"COPY"}, {"empty_layer":true}, {"created_by":"RUN"}]});
+        assert!(with_diff_ids(&json!({}), &layers).get("history").is_none());
+        let expanded = with_diff_ids(&cfg, &layers);
+        assert_eq!(expanded["history"], json!([{"created_by":"COPY"}, {"created_by":"COPY"}, {"empty_layer":true}, {"created_by":"RUN"}]));
+        assert_eq!(with_diff_ids(&expanded, &layers), expanded);
+        let (_, _, cache) = image_bytes(&expanded, &layers, Some("step"));
+        let cached = remote_layers(&source, &serde_json::from_slice(&cache)?, &ids)?;
+        assert_eq!(with_diff_ids(&cfg, &cached), expanded);
+        Ok(())
+    }
+
+    #[test]
     fn context_digest_sees_a_rewrite_with_the_same_size_and_mtime() {
         let d = std::env::temp_dir().join(format!("imgbuild-sums-{}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
@@ -4391,7 +4465,7 @@ mod tests {
     #[test]
     fn a_load_waits_only_for_imports_of_layers_below_it() {
         let state = |names: &[&str]| State {
-            layers: names.iter().map(|n| Blob { shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
+            layers: names.iter().map(|n| Blob { shared_copy: false, continues_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
                 host: String::new(), repo: String::new(), local: None, upload: None, dirs: None }).collect(),
             cfg: Value::Null, key: String::new(),
         };
@@ -4685,6 +4759,39 @@ mod tests {
         };
         assert_eq!(layer(1_700_000_000, "x"), layer(1_800_000_000, "y"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_package_layer_survives_different_bytecode_and_neighbors() {
+        let root = std::env::temp_dir().join(format!("imgbuild-packages-{}", uniq()));
+        fs::create_dir_all(&root).unwrap();
+        let src = Arc::new(root.join("source"));
+        File::create(src.as_ref()).unwrap().set_len(10 << 20).unwrap();
+        let entry = |path: &str, kind| Entry { path: path.into(), kind, meta: Meta { uid: 1000, gid: 1000, mode: 0o755, mtime: 1 } };
+        let file = |path, off, len| entry(path, Kind::Slice(src.clone(), off, len));
+        let build = |neighbor, pyc| {
+            let mut groups = split_large_packages(vec![
+                entry("site-packages", Kind::Dir), entry("site-packages/big", Kind::Dir),
+                file("site-packages/big/lib.so", 0, 6 << 20), file("site-packages/big.libs/lib.so", 6 << 20, 2 << 20),
+                file("site-packages/big/code.pyc", 8 << 20, pyc), file(neighbor, 9 << 20, 100),
+                entry("empty", Kind::Dir), file("alias", 0, 6 << 20),
+            ]);
+            assert_eq!(groups.len(), 2);
+            assert!(groups[0].iter().any(|e| e.path == "alias"));
+            assert!(groups[1].iter().any(|e| e.path == "empty"));
+            assert!(groups[1].iter().any(|e| e.path.ends_with(".pyc")));
+            assert!(groups.iter().all(|g| g.iter().any(|e| e.path == "site-packages" && e.meta.uid == 1000)));
+            groups.iter_mut().map(|g| {
+                canonical(g, 1);
+                write_layer(g, &root.join(neighbor), None).unwrap().digest
+            }).collect::<Vec<_>>()
+        };
+        let a = build("site-packages/small.py", 32);
+        let b = build("site-packages/other.py", 64);
+        assert_eq!(a[0], b[0]);
+        assert_ne!(a[1], b[1]);
+        assert_eq!(split_large_packages(vec![file("other/lib", 0, 9 << 20), file("site-packages/tiny.py", 1, 30)]).len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
