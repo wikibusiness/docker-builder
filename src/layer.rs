@@ -14,7 +14,11 @@ pub struct Layer {
     pub upload: Option<Upload>,
 }
 
-pub(crate) type Target = Option<(Reg, String, bool)>;
+#[derive(Clone, Default)]
+pub(crate) struct Target {
+    pub upload: Option<(Reg, String, bool)>,
+    pub growing: Option<std::sync::Weak<crate::exec::GrowingLayer>>,
+}
 
 struct Hashing {
     inner: BufWriter<File>,
@@ -26,8 +30,20 @@ struct Hashing {
     n: u64,
 }
 
+impl Drop for Hashing {
+    fn drop(&mut self) {
+        if let Some(g) = &self.target.growing && let Some(link) = g.upgrade() {
+            link.unpublish();
+        }
+    }
+}
+
 impl Write for Hashing {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let _writer = match &self.target.growing {
+            Some(g) => Some(g.upgrade().ok_or_else(|| io::Error::other("layer cancelled"))?),
+            None => None,
+        };
         let n = self.inner.write(b)?;
         let before = self.n;
         self.n += n as u64;
@@ -41,7 +57,7 @@ impl Write for Hashing {
             self.h.update(&b[..n]);
         }
         let chunk = before / CHUNK != self.n / CHUNK;
-        if let Some((reg, repo, stream)) = self.target.take_if(|(_, _, stream)| (*stream || chunk) && (!self.prefix || prefix.is_some())) {
+        if let Some((reg, repo, stream)) = self.target.upload.take_if(|(_, _, stream)| (*stream || chunk) && (!self.prefix || prefix.is_some())) {
             self.inner.flush()?;
             self.upload = File::open(&self.tmp).ok().and_then(|f| Upload::start(reg, repo, f, self.n, stream, prefix));
         } else if let Some(upload) = &self.upload && (upload.stream || chunk) {
@@ -154,17 +170,20 @@ pub(crate) fn plain_of(layer: &Path) -> PathBuf {
 
 /// A zstd layer being written to a temporary file in `out_dir`; `finish_layer` names it by its digest.
 pub(crate) fn start_layer(out_dir: &Path) -> Result<(PathBuf, LayerTar)> {
-    start_layer_as(out_dir, false, None)
+    start_layer_as(out_dir, false, Target::default())
 }
 
 const PREFIX_BYTES: u64 = 64 << 10;
 
-pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, target: Target) -> Result<(PathBuf, LayerTar)> {
+pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, mut target: Target) -> Result<(PathBuf, LayerTar)> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(out_dir)?;
     let tmp = out_dir.join(format!(".tmp-{}-{}", crate::exec::uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let prefix = target.is_some() && std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() == Ok("prefix");
-    let file = Hashing { tmp: tmp.clone(), target, prefix, upload: None, inner: BufWriter::with_capacity(1 << 20, File::create(&tmp)?), h: Sha256::new(), n: 0 };
+    let prefix = target.upload.is_some() && std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() == Ok("prefix");
+    let raw = File::create(&tmp)?;
+    target.growing = target.growing.filter(|g| g.upgrade().and_then(|link| link.publish(&tmp)).is_some());
+    let capacity = if target.growing.is_some() { 0 } else { 1 << 20 };
+    let file = Hashing { tmp: tmp.clone(), target, prefix, upload: None, inner: BufWriter::with_capacity(capacity, raw), h: Sha256::new(), n: 0 };
     let mut enc = zstd::Encoder::new(file, 3)?;
     enc.multithread(std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4))?;
     let plain = match plain && std::env::var("IMGBUILD_NO_PLAIN").map_or(true, |v| v.is_empty() || v == "0") {
@@ -177,14 +196,17 @@ pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, target: Target) -> Res
 pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<Layer> {
     let (diff_id, Tee { mut enc, plain }) = b.into_inner()?.finish()?;
     // Layers that fit in the encoder have no compression left to overlap.
-    enc.get_mut().target.take_if(|(_, _, stream)| *stream);
+    enc.get_mut().target.upload.take_if(|(_, _, stream)| *stream);
     let mut file = enc.finish()?;
     file.flush()?;
     let digest = hex::encode(file.h.clone().finalize());
     let size = file.n;
+    if file.target.growing.is_some() && std::env::var_os("IMGBUILD_LAYER_TIMING").is_some() {
+        eprintln!("layer-sealed sha256:{digest} {}", crate::exec::unix_ms());
+    }
     let mut upload = file.upload.take();
-    if let Some(u) = &mut upload && u.stream { u.seal(format!("sha256:{digest}"), size); }
     drop(file);
+    if let Some(u) = &mut upload && u.stream { u.seal(format!("sha256:{digest}"), size); }
     let path = out_dir.join(&digest);
     if let Some(mut p) = plain {
         p.flush()?;
@@ -348,6 +370,42 @@ mod tests {
 
     fn src<'a>(p: &'a Path) -> Source<'a> {
         Source { key: None, src: p, dest: "usr/app", uid: 1000, gid: 1000, epoch: 0, exclude: &[] }
+    }
+
+    #[test]
+    fn growing_layer_streams_before_unlock_and_unlinks_on_cancel() -> Result<()> {
+        use std::io::Read;
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("imgbuild-growing-{}", crate::exec::uniq()));
+        let dir = root.join("direct");
+        let (repo, tag) = ("team/app", "test-ocean-warm-amd64-2");
+        let path = dir.join(format!("{}-growing-{}", hex::encode(Sha256::digest(repo)), hex::encode(Sha256::digest(tag))));
+        let owner = Arc::new(crate::exec::GrowingLayer::new(&dir, repo, tag));
+        let target = Target { upload: None, growing: Some(Arc::downgrade(&owner)) };
+        let (tmp, mut tar) = start_layer_as(&root, false, target.clone())?;
+        let mut reader = File::open(&path)?;
+        assert_eq!(reader.metadata()?.len(), 0);
+        assert!(matches!(reader.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        dir_entry(&mut tar, "first", 0, 0, 0o755, 0)?;
+        tar.get_mut().send()?;
+        tar.get_mut().inner.flush()?;
+        let mut bytes = vec![];
+        assert!(reader.read_to_end(&mut bytes)? > 0);
+        assert!(matches!(reader.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+        dir_entry(&mut tar, "second", 0, 0, 0o755, 0)?;
+        let layer = finish_layer(tar, tmp, &root)?;
+        assert!(!path.exists());
+        reader.try_lock_shared()?;
+        assert!(reader.read_to_end(&mut bytes)? > 0);
+        assert_eq!(bytes, fs::read(layer.path)?);
+        let (_, writer) = start_layer_as(&root, false, target)?;
+        let cancelled = File::open(&path)?;
+        drop(owner);
+        assert!(!path.exists());
+        cancelled.try_lock_shared()?;
+        drop(writer);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

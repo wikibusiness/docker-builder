@@ -2042,8 +2042,35 @@ impl B {
         if node_cache("steps").is_some() { &self.dest } else { &self.cache }
     }
 
-    fn pipeline(&self, final_stage: bool) -> Target {
-        if !final_stage { return None; }
+    fn direct_dir(&self) -> Option<PathBuf> {
+        if !self.live.as_ref()?.copy_layers && std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("1") {
+            node_cache("direct")
+        } else { None }
+    }
+
+    fn warm_tag(&self, platform: &str, slot: usize) -> Option<String> {
+        let tag = format!("{}-ocean-warm-{}-{slot}", self.dest.reference, arch_of(platform));
+        (tag.len() <= 128).then_some(tag)
+    }
+
+    fn growing_layer(&self) -> Option<Arc<GrowingLayer>> {
+        let [platform] = self.o.platforms.as_slice() else { return None };
+        let platforms = self.warm_platforms.as_ref()?;
+        let dir = self.direct_dir()?;
+        let slot = platforms.lock().unwrap().get(platform).map_or(1, |(slot, _)| slot + 1);
+        if slot > 32 { return None; }
+        let tag = self.warm_tag(platform, slot)?;
+        Some(Arc::new(GrowingLayer::new(&dir, &self.dest.repo, &tag)))
+    }
+
+    fn pipeline(&self, final_stage: bool) -> (Target, Option<Arc<GrowingLayer>>) {
+        if !final_stage { return (Target::default(), None); }
+        let growing = self.growing_layer();
+        let target = Target { upload: self.upload_target(), growing: growing.as_ref().map(Arc::downgrade) };
+        (target, growing)
+    }
+
+    fn upload_target(&self) -> Option<(Reg, String, bool)> {
         let stream = match std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() {
             Ok("stream" | "prefix") => true,
             Ok("1") if self.live.as_ref().is_none_or(|live| live.copy_layers) => false,
@@ -2491,11 +2518,11 @@ impl B {
             eprintln!("live upload: start {}", b.digest);
         }
         let started = upload.as_ref().map_or_else(unix_ms, |u| u.started);
+        let direct = if dest {
+            self.direct_dir().and_then(|dir| DirectLayer::link(&dir, repo, &b.digest, &f))
+        } else { None };
         let from_file = || async {
             if dest && self.live.as_ref().is_some_and(|live| !live.copy_layers) {
-                let _direct = if std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("1") {
-                    node_cache("direct").and_then(|dir| DirectLayer::link(&dir, repo, &b.digest, &f))
-                } else { None };
                 reg.stream_blob_file(repo, &b.digest, &f).await
             } else {
                 reg.put_blob_file(repo, &b.digest, &f).await
@@ -2511,6 +2538,7 @@ impl B {
             },
             None => from_file().await,
         };
+        drop(direct);
         if dest {
             self.layer_timing("push", None, started, std::slice::from_ref(b), if pushed.is_ok() { "ok" } else { "error" });
         }
@@ -2539,8 +2567,7 @@ impl B {
             (*slot, std::mem::replace(published, count))
         };
         let me = self.clone();
-        let tag = format!("{}-ocean-warm-{}-{slot}", self.dest.reference, arch_of(platform));
-        if tag.len() > 128 { return }
+        let Some(tag) = self.warm_tag(platform, slot) else { return };
         let skip = if self.standalone_warmup_slots.contains(&slot) { previous } else { 0 };
         let layers: Vec<_> = base.iter().chain(next).skip(skip).cloned().collect();
         let cfg = with_diff_ids(&json!({"os":"linux", "architecture":arch_of(platform), "config":{}}), &layers);
@@ -3049,7 +3076,8 @@ impl B {
             split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
         } else { vec![all] };
         let shared = ctx && self.coordinator.as_ref().is_some_and(|c| c.matches(sources));
-        let target = self.pipeline(final_stage).filter(|(_, _, stream)| !*stream || !shared);
+        let (mut target, _growing) = self.pipeline(final_stage);
+        target.upload = target.upload.filter(|(_, _, stream)| !*stream || !shared);
         let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
             Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g)))
@@ -3306,7 +3334,7 @@ impl B {
         let work = scratch(&self.o.work).join("layers");
         let (daemon, name) = (daemon.clone(), name.clone());
         let epoch = self.o.epoch;
-        let target = self.pipeline(final_stage);
+        let (target, growing) = self.pipeline(final_stage);
         let out = tokio::task::spawn_blocking(move || -> Result<RunLayer> {
             let docker = || {
                 let mut c = docker_cache::command(daemon.as_deref());
@@ -3377,7 +3405,8 @@ impl B {
         if pushed.layers.len() == state.layers.len() {
             // Nothing changed, so docker committed no layer; keep one per step, as `docker build` does.
             let work = scratch(&self.o.work).join("layers");
-            let l = tokio::task::spawn_blocking(move || write_layer(&[], &work, None)).await??;
+            let target = Target { growing: growing.as_ref().map(Arc::downgrade), ..Target::default() };
+            let l = tokio::task::spawn_blocking(move || write_layer(&[], &work, target)).await??;
             return Ok(vec![local_blob(l, Default::default())]);
         }
         ensure!(pushed.layers.len() == state.layers.len() + 1, "committed image has {} layers, expected {}", pushed.layers.len(), state.layers.len() + 1);
@@ -3437,7 +3466,7 @@ impl B {
         let args = argv[1..].to_vec();
         let snapshot = (depth == 0 && seed.get("image") == Some(&Value::Null)).then(|| old.clone());
         let epoch = self.o.epoch;
-        let target = self.pipeline(final_stage);
+        let (target, _growing) = self.pipeline(final_stage);
         let out = tokio::task::spawn_blocking(move || -> Result<Option<(crate::layer::Layer, Dirs)>> {
             let docker = || docker_cache::command(daemon.as_deref());
             // Every file the seed's changed layers had is in this build's, so the copy leaves nothing stale.
@@ -3497,7 +3526,7 @@ impl B {
                 ensure!(status.success(), "RUN failed ({status})");
                 let ran = t0.elapsed().as_secs_f64();
                 let sp = crate::prof::span("incr-layer", String::new);
-                let d = run_layer(&docker, upper.as_ref(), &name, (&work, None), &targets, false, final_stage.then_some(epoch))?;
+                let d = run_layer(&docker, upper.as_ref(), &name, (&work, Target::default()), &targets, false, final_stage.then_some(epoch))?;
                 drop(sp);
                 let Some((d, dirs)) = d else {
                     crate::prof::record("incr-skip", || format!("{label}: no layer read back"), Instant::now());
@@ -3852,6 +3881,32 @@ fn save_seed(lineage: &str, image: Option<&str>, step: &str, pre: usize, depth: 
 /// A directory under IMGBUILD_CACHE_DIR, which outlives the run (the runner's node-local cache).
 fn node_cache(name: &str) -> Option<PathBuf> {
     std::env::var_os("IMGBUILD_CACHE_DIR").map(|d| PathBuf::from(d).join(name))
+}
+
+// The awaiting task owns the link: cancelling spawn_blocking's waiter does not stop the writer.
+pub(crate) struct GrowingLayer {
+    path: PathBuf,
+    link: Mutex<Option<DirectLayer>>,
+}
+
+impl GrowingLayer {
+    pub(crate) fn new(dir: &Path, repo: &str, tag: &str) -> Self {
+        let path = dir.join(format!("{}-growing-{}", &sha(repo.as_bytes())[7..], &sha(tag.as_bytes())[7..]));
+        Self { path, link: Mutex::new(None) }
+    }
+
+    pub(crate) fn publish(&self, source: &Path) -> Option<()> {
+        fs::create_dir_all(self.path.parent()?).ok()?;
+        let file = File::options().write(true).open(source).ok()?;
+        file.try_lock().ok()?;
+        fs::hard_link(source, &self.path).ok()?;
+        *self.link.lock().unwrap() = Some(DirectLayer { path: self.path.clone(), file });
+        Some(())
+    }
+
+    pub(crate) fn unpublish(&self) {
+        self.link.lock().unwrap().take();
+    }
 }
 
 struct DirectLayer {
@@ -4358,7 +4413,7 @@ mod tests {
             let mut entries = t.copy_entries(&sources, "/app/", None, None)?;
             assert_eq!(entries.len(), 3);
             for_context(&mut entries);
-            Ok(write_layer(&entries, &root, None)?.digest)
+            Ok(write_layer(&entries, &root, Target::default())?.digest)
         };
         assert_eq!(digest(dir)?, digest(archive)?);
         fs::remove_dir_all(root)?;
@@ -4778,7 +4833,7 @@ mod tests {
         let ent = |p: &str, k: Kind, mtime| Entry { path: p.into(), kind: k, meta: Meta { uid: 0, gid: 0, mode: 0o644, mtime } };
         let layer = |mut v: Vec<Entry>, n: &str| {
             canonical(&mut v, 1000);
-            write_layer(&v, &root.join(n), None).unwrap().digest
+            write_layer(&v, &root.join(n), Target::default()).unwrap().digest
         };
         let x = vec![ent("d", Kind::Dir, 5000), ent("d/a", Kind::File(a.clone()), 5000), ent("d/b", Kind::File(b.clone()), 7)];
         let y = vec![ent("d/b", Kind::File(b), 7), ent("d/a", Kind::File(a), 9000), ent("d", Kind::Dir, 1234)];
@@ -4798,7 +4853,7 @@ mod tests {
             for_context(&mut v);
             assert_eq!(v[0].meta.mtime, CONTEXT_MTIME);
             canonical(&mut v, CONTEXT_MTIME);
-            write_layer(&v, &root.join(n), None).unwrap().digest
+            write_layer(&v, &root.join(n), Target::default()).unwrap().digest
         };
         assert_eq!(layer(1_700_000_000, "x"), layer(1_800_000_000, "y"));
         let _ = fs::remove_dir_all(&root);
@@ -4901,7 +4956,7 @@ mod tests {
         };
         let base = mk("base.tar", &[("a/nested/old", Some("x"), None), ("b/old", Some("x"), None), ("ab/keep", Some("y"), None)]);
         let delta = mk("delta.tar", &[(".wh.a", Some(""), None), ("b/.wh..wh..opq", Some(""), None), ("b/new", Some("z"), None)]);
-        let (merged, _) = merge_layer(&base, &delta, &root.join("merged"), None).unwrap().unwrap();
+        let (merged, _) = merge_layer(&base, &delta, &root.join("merged"), Target::default()).unwrap().unwrap();
         for layers in [vec![base, delta], vec![merged.path]] {
             let fs = extract(&root.join("deleted"), &layers, &[]).unwrap();
             let entries = Tree::Image(&fs).copy_entries(&["/".into()], "/", None, None).unwrap();
@@ -4928,8 +4983,8 @@ mod tests {
         assert_eq!((e[0].meta.uid, e[0].meta.gid, e[0].meta.mode), (1, 2, 0o640));
         let d = Tree::Image(&files).copy_entries(&["/usr/lib".into()], "/x", None, None).unwrap();
         assert_eq!(d.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["x/a.so.1", "x/b.so.1"], "the destination directory is not the source's (BuildKit)");
-        let l = write_layer(&d, &root.join("out"), None).unwrap();
-        assert_eq!(l.digest, write_layer(&d, &root.join("out2"), None).unwrap().digest, "layers are reproducible");
+        let l = write_layer(&d, &root.join("out"), Target::default()).unwrap();
+        assert_eq!(l.digest, write_layer(&d, &root.join("out2"), Target::default()).unwrap().digest, "layers are reproducible");
         fs::remove_dir_all(&root).unwrap();
     }
 }
