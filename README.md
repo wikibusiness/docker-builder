@@ -59,6 +59,10 @@ The destination registry stays the source of truth. Live copy failures are logge
 
 If `IMGBUILD_STREAM_URL` points at the destination registry itself, set `IMGBUILD_STREAM_LAYERS=0`. Manifests are still announced early, and each layer is uploaded once, in a request that names its digest up front. The registry must pass that upload on to waiting pulls as it arrives. This waits for compression to finish, even with `IMGBUILD_PIPELINE_UPLOAD=1`, because the digest isn't known sooner. With `IMGBUILD_PIPELINE_UPLOAD=stream`, the builder can start sending sooner instead, but pulls of those layers wait for the registry to commit them.
 
+With `IMGBUILD_STREAM_URL`, `IMGBUILD_STREAM_LAYERS=0` and a node cache, set `IMGBUILD_DIRECT_LAYERS=1` to expose newly built final-stage layers of at least 16 MiB (compressed) during the known-digest file upload. The builder hard-links each sealed file at `$IMGBUILD_CACHE_DIR/direct/<repo-hash>-<blob-hash>`. Both hashes are lowercase SHA-256 hex without `sha256:`. Hash the UTF-8 repository name (e.g. `team/app`, without host or tag) and use the compressed blob digest for the second hash.
+
+Mount only `direct/` read-only for a trusted local worker. Open the link during upload and keep the descriptor to finish reading after unlink. Links are best-effort: a collision or filesystem error leaves the normal upload unchanged. Cache hits, intermediate stages and pipelined transfers are not exposed. Cache cleanup removes abandoned links older than an hour.
+
 ## Cache scope
 
 With a persistent `IMGBUILD_CACHE_DIR`, set `IMGBUILD_LAZY_SEEDS=1` to defer importing a whole intermediate RUN's output into Docker until a later incremental build needs it. This saves work when the inputs rarely change, but the first incremental update may take longer. Final-stage and incremental RUNs still retain Docker snapshots. A missing snapshot falls back to a full RUN.

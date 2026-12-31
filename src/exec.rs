@@ -1835,6 +1835,7 @@ struct Blob {
     host: String,
     repo: String,
     local: Option<PathBuf>,
+    built_final: bool,
     shared_copy: bool,
     upload: Option<Arc<Mutex<Option<crate::registry::Upload>>>>,
     /// directories in the layer, when known without reading it
@@ -1992,8 +1993,8 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
     oci_manifest(cfg, layers, key)
 }
 
-fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
-    Blob { shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
+fn local_blob(l: crate::layer::Layer, dirs: Dirs, built_final: bool) -> Blob {
+    Blob { built_final, shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
 }
 
 fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
@@ -2004,7 +2005,7 @@ fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Bl
         diff_id: id.as_str().context("layer diff_id")?.into(),
         size: l["size"].as_u64().unwrap_or(0),
         media_type: oci_layer_type(l["mediaType"].as_str().unwrap_or_default()),
-        host: source.host.clone(), repo: source.repo.clone(), local: None, shared_copy: false, upload: None, dirs: dirs_from(l),
+        host: source.host.clone(), repo: source.repo.clone(), local: None, built_final: false, shared_copy: false, upload: None, dirs: dirs_from(l),
     })).collect()
 }
 /// The literal leading directories of a source path, before any glob.
@@ -2493,6 +2494,9 @@ impl B {
         let started = upload.as_ref().map_or_else(unix_ms, |u| u.started);
         let from_file = || async {
             if dest && self.live.as_ref().is_some_and(|live| !live.copy_layers) {
+                let _direct = if std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("1") {
+                    node_cache("direct").and_then(|dir| DirectLayer::link(&dir, repo, b))
+                } else { None };
                 reg.stream_blob_file(repo, &b.digest, &f).await
             } else {
                 reg.put_blob_file(repo, &b.digest, &f).await
@@ -2821,7 +2825,7 @@ impl B {
                         };
                         let (chown, dest, fs) = tokio::try_join!(self.ids(&state, chown.as_ref()), self.copy_dest(&state, dest), source)?;
                         let inc = if fs.is_none() {
-                            self.copy_incremental(&state, &from, &seed_key, sources, &dest, chown, *chmod).await?
+                            self.copy_incremental(&state, &from, &seed_key, sources, &dest, chown, *chmod, final_stage).await?
                         } else { None };
                         if let Some((out, added)) = inc {
                             step_done(&label, &format!(" (incremental, {:.1} MB)", added as f64 / 1e6));
@@ -2930,7 +2934,7 @@ impl B {
     /// and the size of the new ones; None when that does not apply.
     #[allow(clippy::too_many_arguments)]
     async fn copy_incremental(self: &Arc<Self>, state: &State, from: &State, seed_key: &str, sources: &[String], dest: &str,
-        chown: Option<(u64, u64)>, chmod: Option<u32>) -> Result<Option<(Vec<Blob>, u64)>> {
+        chown: Option<(u64, u64)>, chmod: Option<u32>, final_stage: bool) -> Result<Option<(Vec<Blob>, u64)>> {
         let Some(seed) = node_cache("copyseeds").and_then(|d| timed("copyseed-read", || fs::read(d.join(seed_key)).ok())).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Ok(None) };
         let (Some(step), Some(n), Some(old)) = (seed["step"].as_str(), seed["n"].as_u64(), seed["src"].as_array()) else { return Ok(None) };
         let old: Vec<String> = old.iter().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -2993,7 +2997,7 @@ impl B {
         let same = tokio::task::spawn_blocking(move || paths.iter().try_fold(true, |all, l| anyhow::Ok(all && redundant(l, &old_files)?))).await??;
         if same { return Ok(Some((old_out, 0))); }
         let size = new.iter().map(|(l, _)| l.size).sum();
-        let added = new.into_iter().map(|(l, dirs)| local_blob(l, dirs));
+        let added = new.into_iter().map(|(l, dirs)| local_blob(l, dirs, final_stage));
         Ok(Some((old_out.into_iter().chain(added).collect(), size)))
     }
 
@@ -3049,7 +3053,7 @@ impl B {
         let target = self.pipeline(final_stage).filter(|(_, _, stream)| !*stream || !shared);
         let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
-            Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g)))
+            Ok(local_blob(write_layer(&g, &work, target.clone())?, dirs_of(&g), final_stage))
         }).collect::<Result<_>>()).await??;
         let size = out.iter().map(|b| b.size).sum::<u64>();
         crate::prof::note(&mut sp, &format!("{:.1} MB in {} layers", size as f64 / 1e6, out.len()));
@@ -3349,7 +3353,7 @@ impl B {
                 let _s = crate::prof::span("run-layer", || if upper.is_some() { "upper dir".into() } else { "container".into() });
                 if let Some((l, dirs)) = run_layer(&docker, upper.as_ref(), &name, (&work, target), &targets, true, final_stage.then_some(epoch))? {
                     used_image(daemon.as_deref(), &img);
-                    return Ok((Some(local_blob(l, dirs)), [ran, t0.elapsed().as_secs_f64() - ran, 0.0]));
+                    return Ok((Some(local_blob(l, dirs, final_stage)), [ran, t0.elapsed().as_secs_f64() - ran, 0.0]));
                 }
             }
             sh(docker().args(["commit", &name, &tmp]))?;
@@ -3375,7 +3379,7 @@ impl B {
             // Nothing changed, so docker committed no layer; keep one per step, as `docker build` does.
             let work = scratch(&self.o.work).join("layers");
             let l = tokio::task::spawn_blocking(move || write_layer(&[], &work, None)).await??;
-            return Ok(vec![local_blob(l, Default::default())]);
+            return Ok(vec![local_blob(l, Default::default(), final_stage)]);
         }
         ensure!(pushed.layers.len() == state.layers.len() + 1, "committed image has {} layers, expected {}", pushed.layers.len(), state.layers.len() + 1);
         Ok(vec![pushed.layers.last().unwrap().clone()])
@@ -3519,7 +3523,7 @@ impl B {
             result
         }).await??;
         Ok(out.map(|(l, dirs)| {
-            let new = local_blob(l, dirs);
+            let new = local_blob(l, dirs, final_stage);
             (if final_stage { vec![new] } else { old_run.iter().cloned().chain([new]).collect() }, depth + 1)
         }))
     }
@@ -3851,6 +3855,56 @@ fn node_cache(name: &str) -> Option<PathBuf> {
     std::env::var_os("IMGBUILD_CACHE_DIR").map(|d| PathBuf::from(d).join(name))
 }
 
+struct DirectLayer {
+    path: PathBuf,
+    file: File,
+}
+
+impl DirectLayer {
+    fn link(dir: &Path, repo: &str, b: &Blob) -> Option<Self> {
+        if !b.built_final || b.size < 16 << 20 || b.upload.is_some() { return None; }
+        let source = b.local.as_ref()?;
+        let digest = b.digest.strip_prefix("sha256:")?;
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+        let path = dir.join(format!("{}-{digest}", hex::encode(Sha256::digest(repo.as_bytes()))));
+        fs::create_dir_all(dir).ok()?;
+        // A hard link inherits the source mtime. Refresh it before a concurrent prune can see it.
+        File::open(source).ok()?.set_modified(std::time::SystemTime::now()).ok()?;
+        fs::hard_link(source, &path).ok()?;
+        let Ok(file) = File::open(&path) else {
+            let _ = fs::remove_file(path);
+            return None;
+        };
+        let link = Self { path, file };
+        link.file.try_lock_shared().ok()?;
+        Some(link)
+    }
+
+    fn prune(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            let path = entry.path();
+            if let Ok(file) = File::open(&path) && file.try_lock().is_ok()
+                && file.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600)
+            {
+                drop(Self { path, file });
+            }
+        }
+    }
+}
+
+impl Drop for DirectLayer {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(own), Ok(current)) = (self.file.metadata(), fs::symlink_metadata(&self.path))
+            && (own.dev(), own.ino()) == (current.dev(), current.ino())
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// This run's built layers and extracted filesystems: in the node cache's directory when there is one, as
 /// `record` and the subset cache hard-link from them, and link() fails across mount points (a runner's work
 /// dir and cache are two mounts of one disk), which made every layer be written twice.
@@ -3930,7 +3984,7 @@ fn local_step_inner(key: &str) -> Option<State> {
             _ => None,
         };
         let dirs = l["dirs"].as_str().and_then(|d| dirs_from(&json!({"annotations": {"imgbuild.dirs": d}})));
-        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, upload: None, dirs });
+        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, built_final: false, shared_copy: false, upload: None, dirs });
     }
     touch(&p);
     Some(State { layers, cfg: v["cfg"].clone(), key: v["key"].as_str()?.to_string() })
@@ -4167,6 +4221,7 @@ fn prune_node_cache() {
             docker_cache::prune(Some(host), false);
         }
     }
+    if let Some(dir) = node_cache("direct") { DirectLayer::prune(&dir); }
     for d in ["dirs", "copyseeds", "blobs", ""] {
         for e in node_cache(d).and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten() {
             let old = e.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600);
@@ -4228,6 +4283,71 @@ fn prune_node_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn direct_blob(root: &Path) -> Result<Blob> {
+        fs::create_dir_all(root)?;
+        let path = root.join("layer");
+        let size = 16 << 20;
+        File::create(&path)?.set_len(size)?;
+        Ok(local_blob(crate::layer::Layer { path, digest: sha(b"layer"), diff_id: String::new(), size, upload: None }, Default::default(), true))
+    }
+
+    #[test]
+    fn direct_layer_is_pinned_by_the_reader_and_never_replaces_an_owner() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("imgbuild-direct-{}", uniq()));
+        let dir = root.join("direct");
+        let b = direct_blob(&root)?;
+        let repo = "team/app";
+        let path = dir.join(format!("{}-{}", &sha(repo.as_bytes())[7..], &b.digest[7..]));
+        let owner = DirectLayer::link(&dir, repo, &b).unwrap();
+        let reader = File::open(&path)?;
+        let source = b.local.as_ref().unwrap();
+        assert_eq!(reader.metadata()?.ino(), fs::metadata(source)?.ino());
+        let other = direct_blob(&root.join("other"))?;
+        assert!(DirectLayer::link(&dir, repo, &other).is_none());
+        assert_eq!(fs::metadata(&path)?.ino(), reader.metadata()?.ino());
+        fs::remove_file(&path)?;
+        let replacement = DirectLayer::link(&dir, repo, &other).unwrap();
+        drop(owner);
+        assert!(path.exists());
+        drop(replacement);
+        assert!(!path.exists());
+        fs::remove_file(source)?;
+        assert_eq!(reader.metadata()?.len(), b.size);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_layer_requires_new_final_output_and_prunes_only_stale_unlocked_links() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("imgbuild-direct-prune-{}", uniq()));
+        let dir = root.join("direct");
+        let mut b = direct_blob(&root)?;
+        b.built_final = false;
+        assert!(DirectLayer::link(&dir, "repo", &b).is_none());
+        b.built_final = true;
+        b.size -= 1;
+        assert!(DirectLayer::link(&dir, "repo", &b).is_none());
+        b.size += 1;
+        let source = File::open(b.local.as_ref().unwrap())?;
+        source.set_modified(std::time::UNIX_EPOCH)?;
+        let link = DirectLayer::link(&dir, "repo", &b).unwrap();
+        assert!(link.file.metadata()?.modified()?.elapsed()?.as_secs() < 3600);
+        source.set_modified(std::time::UNIX_EPOCH)?;
+        DirectLayer::prune(&dir);
+        assert!(link.path.exists());
+        drop(link);
+        let stale = dir.join("stale");
+        fs::hard_link(b.local.as_ref().unwrap(), &stale)?;
+        let fresh = dir.join("fresh");
+        File::create(&fresh)?;
+        DirectLayer::prune(&dir);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn archive_context_matches_directory_copy() -> Result<()> {
@@ -4369,7 +4489,7 @@ mod tests {
             let file = d.join(name);
             fs::write(&file, format!("{name} {}", uniq()))?;
             let l = crate::layer::build(&crate::layer::Source { key: None, src: &file, dest: name, uid: 0, gid: 0, epoch: 0, exclude: &[] }, &d.join("layers"))?;
-            Ok(local_blob(l, Default::default()))
+            Ok(local_blob(l, Default::default(), false))
         };
         let layers = [layer("a")?, layer("b")?, layer("c")?];
         let arch = arch_of(match std::env::consts::ARCH { "aarch64" => "linux/arm64", _ => "linux/amd64" }).to_string();
@@ -4401,7 +4521,7 @@ mod tests {
     #[test]
     fn a_load_waits_only_for_imports_of_layers_below_it() {
         let state = |names: &[&str]| State {
-            layers: names.iter().map(|n| Blob { shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
+            layers: names.iter().map(|n| Blob { built_final: false, shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
                 host: String::new(), repo: String::new(), local: None, upload: None, dirs: None }).collect(),
             cfg: Value::Null, key: String::new(),
         };
