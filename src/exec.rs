@@ -1828,6 +1828,7 @@ fn context_key(tree: Tree<'_>, sources: &[String]) -> Result<String> {
 
 #[derive(Clone)]
 struct Blob {
+    slot: Option<usize>,
     digest: String,
     diff_id: String,
     size: u64,
@@ -1986,6 +1987,8 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>, inline: bool) ->
         if key.is_some() {
             d["annotations"] = json!({"imgbuild.diff_id": l.diff_id});
             if let Some(dirs) = &l.dirs { d["annotations"]["imgbuild.dirs"] = json!(dirs_json(dirs)); }
+        } else if inline && let Some(slot) = l.slot {
+            d["annotations"] = json!({"imgbuild.slot": slot.to_string()});
         }
         d
     }).collect();
@@ -1993,13 +1996,14 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>, inline: bool) ->
 }
 
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
-    Blob { shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
+    Blob { slot: l.slot, shared_copy: false, digest: l.digest, diff_id: l.diff_id, size: l.size, media_type: "application/vnd.oci.image.layer.v1.tar+zstd".into(), host: String::new(), repo: String::new(), local: Some(l.path), upload: l.upload.map(|u| Arc::new(Mutex::new(Some(u)))), dirs: Some(dirs) }
 }
 
 fn remote_layers(source: &Ref, manifest: &Value, ids: &[Value]) -> Result<Vec<Blob>> {
     let layers = manifest["layers"].as_array().context("layers")?;
     ensure!(layers.len() == ids.len(), "image layer count does not match diff_ids");
     layers.iter().zip(ids).map(|(l, id)| Ok(Blob {
+        slot: None,
         digest: l["digest"].as_str().context("layer digest")?.into(),
         diff_id: id.as_str().context("layer diff_id")?.into(),
         size: l["size"].as_u64().unwrap_or(0),
@@ -2043,13 +2047,13 @@ impl B {
     }
 
     fn direct_dir(&self) -> Option<PathBuf> {
-        if !self.live.as_ref()?.copy_layers && matches!(std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref(), Ok("1" | "child")) {
+        if !self.live.as_ref()?.copy_layers && matches!(std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref(), Ok("1" | "child" | "coordinated")) {
             node_cache("direct")
         } else { None }
     }
 
     fn direct_child(&self) -> bool {
-        self.o.platforms.len() == 1 && self.direct_dir().is_some() && std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("child")
+        self.o.platforms.len() == 1 && self.direct_dir().is_some() && matches!(std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref(), Ok("child" | "coordinated"))
     }
 
     fn warm_tag(&self, platform: &str, slot: usize) -> Option<String> {
@@ -2064,7 +2068,11 @@ impl B {
         let slot = platforms.lock().unwrap().get(platform).map_or(1, |(slot, _)| slot + 1);
         if slot > 32 { return None; }
         let tag = self.warm_tag(platform, slot)?;
-        Some(Arc::new(GrowingLayer::new(&dir, &self.dest.repo, &tag)))
+        let mut layer = GrowingLayer::new(&dir, &self.dest.repo, &tag);
+        if std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("coordinated") {
+            layer.arm(slot)?;
+        }
+        Some(Arc::new(layer))
     }
 
     fn pipeline(&self, final_stage: bool) -> (Target, Option<Arc<GrowingLayer>>) {
@@ -3047,6 +3055,7 @@ impl B {
     async fn make_layer(self: &Arc<Self>, state: &State, step: &Step, tree: Tree<'_>, (dest, chown): (&str, Option<(u64, u64)>), tc: Instant, final_stage: bool) -> Result<Vec<Blob>> {
         let Op::Copy { src, sources, chmod, .. } = &step.op else { unreachable!() };
         let (ctx, chmod) = (matches!(src, Src::Context), *chmod);
+        let (mut target, _growing) = self.pipeline(final_stage);
         let tm = tc.elapsed().as_secs_f64();
         let sp = crate::prof::span("copy-entries", || step.text.chars().take(60).collect());
         let entries = tokio::task::block_in_place(|| tree.copy_entries(sources, dest, chown, chmod))?;
@@ -3089,7 +3098,6 @@ impl B {
             split_by_package(all, std::env::var("IMGBUILD_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
         } else { vec![all] };
         let shared = ctx && self.coordinator.as_ref().is_some_and(|c| c.matches(sources));
-        let (mut target, _growing) = self.pipeline(final_stage);
         target.upload = target.upload.filter(|(_, _, stream)| !*stream || !shared);
         let out: Vec<Blob> = tokio::task::spawn_blocking(move || groups.into_iter().map(|mut g| {
             canonical(&mut g, epoch);
@@ -3898,6 +3906,7 @@ fn node_cache(name: &str) -> Option<PathBuf> {
 
 // The awaiting task owns the link: cancelling spawn_blocking's waiter does not stop the writer.
 pub(crate) struct GrowingLayer {
+    pub(crate) slot: Option<usize>,
     path: PathBuf,
     link: Mutex<Option<DirectLayer>>,
 }
@@ -3905,7 +3914,29 @@ pub(crate) struct GrowingLayer {
 impl GrowingLayer {
     pub(crate) fn new(dir: &Path, repo: &str, tag: &str) -> Self {
         let path = dir.join(format!("{}-growing-{}", &sha(repo.as_bytes())[7..], &sha(tag.as_bytes())[7..]));
-        Self { path, link: Mutex::new(None) }
+        Self { slot: None, path, link: Mutex::new(None) }
+    }
+
+    pub(crate) fn arm(&mut self, slot: usize) -> Option<()> {
+        fs::create_dir_all(self.path.parent()?).ok()?;
+        let file = File::create_new(&self.path).ok()?;
+        let link = DirectLayer { path: self.path.clone(), file };
+        link.file.try_lock().ok()?;
+        *self.link.get_mut().unwrap() = Some(link);
+        self.slot = Some(slot);
+        Some(())
+    }
+
+    pub(crate) fn prepared(&self, tmp: &Path) -> Option<File> {
+        let link = self.link.lock().unwrap();
+        let link = link.as_ref()?;
+        let writer = link.file.try_clone().ok()?;
+        fs::hard_link(&link.path, tmp).ok()?;
+        if !link.owns(tmp) {
+            let _ = fs::remove_file(tmp);
+            return None;
+        }
+        Some(writer)
     }
 
     pub(crate) fn publish(&self, source: &Path) -> Option<()> {
@@ -3928,6 +3959,12 @@ struct DirectLayer {
 }
 
 impl DirectLayer {
+    fn owns(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((self.file.metadata(), fs::symlink_metadata(path)), (Ok(own), Ok(current))
+            if (own.dev(), own.ino()) == (current.dev(), current.ino()))
+    }
+
     fn link(dir: &Path, repo: &str, digest: &str, source: &Path) -> Option<Self> {
         let digest = digest.strip_prefix("sha256:")?;
         if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
@@ -3961,10 +3998,7 @@ impl DirectLayer {
 
 impl Drop for DirectLayer {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(own), Ok(current)) = (self.file.metadata(), fs::symlink_metadata(&self.path))
-            && (own.dev(), own.ino()) == (current.dev(), current.ino())
-        {
+        if self.owns(&self.path) {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -4049,7 +4083,7 @@ fn local_step_inner(key: &str) -> Option<State> {
             _ => None,
         };
         let dirs = l["dirs"].as_str().and_then(|d| dirs_from(&json!({"annotations": {"imgbuild.dirs": d}})));
-        layers.push(Blob { digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, upload: None, dirs });
+        layers.push(Blob { slot: None, digest: s("digest"), diff_id: s("diff_id"), size: l["size"].as_u64()?, media_type: s("media_type"), host: s("host"), repo: s("repo"), local, shared_copy: false, upload: None, dirs });
     }
     touch(&p);
     Some(State { layers, cfg: v["cfg"].clone(), key: v["key"].as_str()?.to_string() })
@@ -4462,6 +4496,37 @@ mod tests {
     }
 
     #[test]
+    fn coordinated_slots_follow_the_fresh_descriptor_not_the_layer_index() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("imgbuild-slots-{}", uniq()));
+        let arm = || GrowingLayer::new(&root, "team/app", "build-ocean-warm-amd64-2");
+        let mut owner = arm();
+        owner.arm(2).unwrap();
+        let mut reader = File::open(&owner.path)?;
+        assert!(arm().arm(2).is_none());
+        let owner = Arc::new(owner);
+        let target = Target { growing: Some(Arc::downgrade(&owner)), ..Default::default() };
+        let build = |target| write_layer(&[], &root, target).map(|l| local_blob(l, Default::default()));
+        let base = build(Target::default())?;
+        let fresh = build(target.clone())?;
+        let mut bytes = vec![];
+        reader.read_to_end(&mut bytes)?;
+        assert_eq!(sha(&bytes), fresh.digest);
+        assert!(!owner.path.exists());
+        let split = build(target)?;
+        let layers = [base.clone(), base, fresh, split];
+        let (_, _, bytes) = image_bytes(&json!({}), &layers, None, true);
+        let m: Value = serde_json::from_slice(&bytes)?;
+        let slots: Vec<_> = m["layers"].as_array().unwrap().iter().map(|l| l["annotations"]["imgbuild.slot"].as_str()).collect();
+        assert_eq!(slots, [None, None, Some("2"), None]);
+        let mut cancelled = arm();
+        cancelled.arm(2).unwrap();
+        drop(cancelled);
+        assert!(!owner.path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn only_small_image_configs_are_embedded_when_requested() -> Result<()> {
         use base64::Engine;
         let limit = crate::INLINE_CONFIG_LIMIT;
@@ -4595,7 +4660,7 @@ mod tests {
     #[test]
     fn a_load_waits_only_for_imports_of_layers_below_it() {
         let state = |names: &[&str]| State {
-            layers: names.iter().map(|n| Blob { shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
+            layers: names.iter().map(|n| Blob { slot: None, shared_copy: false, digest: n.to_string(), diff_id: String::new(), size: 0, media_type: String::new(),
                 host: String::new(), repo: String::new(), local: None, upload: None, dirs: None }).collect(),
             cfg: Value::Null, key: String::new(),
         };
