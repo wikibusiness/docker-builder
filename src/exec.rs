@@ -1972,6 +1972,7 @@ struct B {
     early_run: Option<Arc<tokio::sync::Semaphore>>,
     warm_platforms: Option<Mutex<HashMap<String, (usize, usize)>>>,
     armed: Mutex<BTreeMap<usize, GrowingLayer>>,
+    previous: Arc<Mutex<Option<DirectLayer>>>,
     standalone_warmup_slots: Vec<usize>,
     dest: Ref,
     target: usize,
@@ -2072,6 +2073,7 @@ impl B {
             if armed.contains_key(&slot) { continue; }
             let Some(tag) = self.warm_tag(platform, slot) else { break };
             let mut layer = GrowingLayer::new(&dir, &self.dest.repo, &tag);
+            layer.previous = Some(self.previous.clone());
             if layer.arm(slot).is_some() { armed.insert(slot, layer); }
         }
     }
@@ -3683,7 +3685,7 @@ async fn build_in(o: Opts) -> Result<String> {
         published: Default::default(), rootfs: Default::default(), uploads: Default::default(), live: crate::live::Live::from_env(&d0.host), dest: d0.clone(), target, dirs: Default::default(), blobs: Default::default(), docker: OnceCell::new(),
         early_run: (std::env::var("IMGBUILD_EARLY_RUN").as_deref() == Ok("1")).then(|| Arc::new(tokio::sync::Semaphore::new(2))),
         warm_platforms: (std::env::var("IMGBUILD_IMAGE_VOLUME").as_deref() == Ok("1") && std::env::var("IMGBUILD_EARLY_RUN").as_deref() == Ok("1")).then(Mutex::default),
-        armed: Mutex::default(), binfmt: Default::default(), t0,
+        armed: Mutex::default(), previous: Default::default(), binfmt: Default::default(), t0,
     });
     b.arm_next(0);
     let platforms = b.o.platforms.clone();
@@ -3718,6 +3720,7 @@ async fn build_in(o: Opts) -> Result<String> {
     }
     let states = try_join_all(platforms.iter().map(|p| b.state(target, p))).await;
     b.armed.lock().unwrap().clear();
+    b.previous.lock().unwrap().take();
     let states = states?;
     if !b.o.export.is_empty() {
         for (platform, state) in platforms.iter().zip(&states) {
@@ -3926,19 +3929,21 @@ pub(crate) struct GrowingLayer {
     pub(crate) slot: Option<usize>,
     path: PathBuf,
     link: Mutex<Option<DirectLayer>>,
+    previous: Option<Arc<Mutex<Option<DirectLayer>>>>,
 }
 
 impl GrowingLayer {
     pub(crate) fn new(dir: &Path, repo: &str, tag: &str) -> Self {
         let path = dir.join(format!("{}-growing-{}", &sha(repo.as_bytes())[7..], &sha(tag.as_bytes())[7..]));
-        Self { slot: None, path, link: Mutex::new(None) }
+        Self { slot: None, path, link: Mutex::new(None), previous: None }
     }
 
     pub(crate) fn arm(&mut self, slot: usize) -> Option<()> {
         fs::create_dir_all(self.path.parent()?).ok()?;
         let file = File::create_new(&self.path).ok()?;
         let link = DirectLayer { path: self.path.clone(), file };
-        link.file.try_lock().ok()?;
+        // create_new owns the slot. The sealed digest link needs a shared lock on this inode too.
+        link.file.try_lock_shared().ok()?;
         *self.link.get_mut().unwrap() = Some(link);
         self.slot = Some(slot);
         Some(())
@@ -3963,6 +3968,12 @@ impl GrowingLayer {
         fs::hard_link(source, &self.path).ok()?;
         *self.link.lock().unwrap() = Some(DirectLayer { path: self.path.clone(), file });
         Some(())
+    }
+
+    pub(crate) fn sealed(&self) {
+        if let Some(previous) = &self.previous {
+            *previous.lock().unwrap() = self.link.lock().unwrap().take();
+        }
     }
 
     pub(crate) fn unpublish(&self) {
@@ -4509,6 +4520,31 @@ mod tests {
                 assert!(m.get("annotations").is_none() && m["layers"][0].get("annotations").is_none());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn coordinated_reader_can_join_one_sealed_slot_late() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("imgbuild-late-{}", uniq()));
+        let previous = Arc::new(Mutex::new(None));
+        let build = |slot| -> Result<_> {
+            let mut owner = GrowingLayer::new(&root, "team/app", &format!("build-ocean-warm-amd64-{slot}"));
+            owner.previous = Some(previous.clone());
+            owner.arm(slot).unwrap();
+            let owner = Arc::new(owner);
+            let target = Target { growing: Some(Arc::downgrade(&owner)), ..Target::default() };
+            let layer = write_layer(&[], &root, target)?;
+            Ok((owner.path.clone(), layer))
+        };
+        let (first, layer) = build(1)?;
+        assert_eq!(sha(&fs::read(&first)?), layer.digest);
+        let upload = DirectLayer::link(&root, "team/app", &layer.digest, &layer.path).unwrap();
+        let (second, _) = build(2)?;
+        assert!(!first.exists() && second.exists() && upload.path.exists());
+        previous.lock().unwrap().take();
+        assert!(!second.exists());
+        drop(upload);
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 

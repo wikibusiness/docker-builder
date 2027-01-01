@@ -224,6 +224,7 @@ pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<
             eprintln!("layer-sealed sha256:{digest} {}", crate::exec::unix_ms());
         }
     }
+    if let Some(g) = file.target.growing.as_ref().and_then(std::sync::Weak::upgrade) { g.sealed(); }
     let mut upload = file.upload.take();
     drop(file);
     if let Some(u) = &mut upload && u.stream { u.seal(format!("sha256:{digest}"), size); }
