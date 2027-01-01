@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub struct Layer {
+    pub(crate) slot: Option<usize>,
     pub path: PathBuf,
     pub digest: String,
     pub diff_id: String,
@@ -114,6 +115,7 @@ pub(crate) struct ParHash<W: Write> {
     buf: Vec<u8>,
     tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     hasher: std::thread::JoinHandle<Sha256>,
+    flush_first: bool,
 }
 
 impl<W: Write> ParHash<W> {
@@ -126,7 +128,7 @@ impl<W: Write> ParHash<W> {
             }
             h
         });
-        ParHash { inner, buf: Vec::with_capacity(1 << 20), tx, hasher }
+        ParHash { inner, buf: Vec::with_capacity(1 << 20), tx, hasher, flush_first: false }
     }
 
     fn send(&mut self) -> io::Result<()> {
@@ -150,7 +152,11 @@ impl<W: Write> ParHash<W> {
 impl<W: Write> Write for ParHash<W> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.buf.extend_from_slice(b);
-        if self.buf.len() >= 1 << 20 {
+        if self.flush_first && self.buf.len() >= 4096 {
+            self.send()?;
+            self.inner.flush()?;
+            self.flush_first = false;
+        } else if self.buf.len() >= 1 << 20 {
             self.send()?;
         }
         Ok(b.len())
@@ -180,8 +186,14 @@ pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, mut target: Target) ->
     fs::create_dir_all(out_dir)?;
     let tmp = out_dir.join(format!(".tmp-{}-{}", crate::exec::uniq(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let prefix = target.upload.is_some() && std::env::var("IMGBUILD_PIPELINE_UPLOAD").as_deref() == Ok("prefix");
-    let raw = File::create(&tmp)?;
-    target.growing = target.growing.filter(|g| g.upgrade().and_then(|link| link.publish(&tmp)).is_some());
+    let owner = target.growing.as_ref().and_then(std::sync::Weak::upgrade);
+    let prepared = owner.as_ref().filter(|g| g.slot.is_some()).and_then(|g| g.prepared(&tmp));
+    let flush_first = prepared.is_some();
+    let raw = if let Some(writer) = prepared { writer } else {
+        let file = File::create_new(&tmp)?;
+        target.growing = target.growing.filter(|_| owner.is_some_and(|g| g.slot.is_none() && g.publish(&tmp).is_some()));
+        file
+    };
     let capacity = if target.growing.is_some() { 0 } else { 1 << 20 };
     let file = Hashing { tmp: tmp.clone(), target, prefix, upload: None, inner: BufWriter::with_capacity(capacity, raw), h: Sha256::new(), n: 0 };
     let mut enc = zstd::Encoder::new(file, 3)?;
@@ -190,7 +202,9 @@ pub(crate) fn start_layer_as(out_dir: &Path, plain: bool, mut target: Target) ->
         true => Some(BufWriter::with_capacity(1 << 20, File::create(plain_of(&tmp))?)),
         false => None,
     };
-    Ok((tmp, tar::Builder::new(ParHash::new(Tee { enc, plain }))))
+    let mut writer = ParHash::new(Tee { enc, plain });
+    writer.flush_first = flush_first;
+    Ok((tmp, tar::Builder::new(writer)))
 }
 
 pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<Layer> {
@@ -201,8 +215,14 @@ pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<
     file.flush()?;
     let digest = hex::encode(file.h.clone().finalize());
     let size = file.n;
+    let slot = file.target.growing.as_ref().and_then(|g| g.upgrade()?.slot);
     if file.target.growing.is_some() && std::env::var_os("IMGBUILD_LAYER_TIMING").is_some() {
-        eprintln!("layer-sealed sha256:{digest} {}", crate::exec::unix_ms());
+        if let Some(slot) = slot {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            eprintln!("layer-sealed-ns sha256:{digest} {ns} {slot}");
+        } else {
+            eprintln!("layer-sealed sha256:{digest} {}", crate::exec::unix_ms());
+        }
     }
     let mut upload = file.upload.take();
     drop(file);
@@ -220,7 +240,7 @@ pub(crate) fn finish_layer(b: LayerTar, tmp: PathBuf, out_dir: &Path) -> Result<
         }
     }
     fs::rename(&tmp, &path)?;
-    Ok(Layer { path, digest: format!("sha256:{digest}"), diff_id: format!("sha256:{diff_id}"), size, upload })
+    Ok(Layer { slot, path, digest: format!("sha256:{digest}"), diff_id: format!("sha256:{diff_id}"), size, upload })
 }
 
 pub fn build(s: &Source, out_dir: &Path) -> Result<Layer> {
@@ -355,7 +375,7 @@ pub fn build_cached(s: &Source, work: &Path) -> Result<(Layer, bool)> {
         if let [digest, diff_id, size] = p[..] {
             let path = work.join(digest.trim_start_matches("sha256:"));
             if path.exists() {
-                return Ok((Layer { path, digest: digest.into(), diff_id: diff_id.into(), size: size.parse()?, upload: None }, true));
+                return Ok((Layer { slot: None, path, digest: digest.into(), diff_id: diff_id.into(), size: size.parse()?, upload: None }, true));
             }
         }
     }
