@@ -1980,7 +1980,7 @@ struct B {
     t0: Instant,
 }
 
-fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, String, Bytes) {
+fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>, inline: bool) -> (Bytes, String, Bytes) {
     let layers = layers.iter().map(|l| {
         let mut d = json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size});
         if key.is_some() {
@@ -1989,7 +1989,7 @@ fn image_bytes(cfg: &Value, layers: &[Blob], key: Option<&str>) -> (Bytes, Strin
         }
         d
     }).collect();
-    oci_manifest(cfg, layers, key)
+    oci_manifest(cfg, layers, key, inline)
 }
 
 fn local_blob(l: crate::layer::Layer, dirs: Dirs) -> Blob {
@@ -2043,9 +2043,13 @@ impl B {
     }
 
     fn direct_dir(&self) -> Option<PathBuf> {
-        if !self.live.as_ref()?.copy_layers && std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("1") {
+        if !self.live.as_ref()?.copy_layers && matches!(std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref(), Ok("1" | "child")) {
             node_cache("direct")
         } else { None }
+    }
+
+    fn direct_child(&self) -> bool {
+        self.o.platforms.len() == 1 && self.direct_dir().is_some() && std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("child")
     }
 
     fn warm_tag(&self, platform: &str, slot: usize) -> Option<String> {
@@ -2566,6 +2570,7 @@ impl B {
             *slot += 1;
             (*slot, std::mem::replace(published, count))
         };
+        if self.direct_child() { return; }
         let me = self.clone();
         let Some(tag) = self.warm_tag(platform, slot) else { return };
         let skip = if self.standalone_warmup_slots.contains(&slot) { previous } else { 0 };
@@ -2573,7 +2578,7 @@ impl B {
         let cfg = with_diff_ids(&json!({"os":"linux", "architecture":arch_of(platform), "config":{}}), &layers);
         tokio::spawn(async move {
             let repo = &me.dest.repo;
-            let (cb, cd, manifest) = image_bytes(&cfg, &layers, None);
+            let (cb, cd, manifest) = image_bytes(&cfg, &layers, None, false);
             let announce = async {
                 live.blob_bytes(repo, &cd, cb).await?;
                 live.manifest(repo, &tag, MANIFEST, manifest).await?;
@@ -2621,7 +2626,8 @@ impl B {
             stream::iter(jobs).buffer_unordered(16).try_collect::<Vec<_>>()
         };
         let reg = self.reg(host);
-        let (cb, cd, mb) = image_bytes(cfg, layers, key);
+        let inline = key.is_none() && self.direct_child();
+        let (cb, cd, mb) = image_bytes(cfg, layers, key, inline);
         let md = sha(&mb);
         // A previous PUT is only a hint: the registry validates the manifest again and may have collected blobs.
         let published = node_cache("steps").filter(|_| key.is_none())
@@ -2630,9 +2636,15 @@ impl B {
         let started = unix_ms();
         let announce = async {
             if key.is_none() && let Some(live) = &self.live {
-                live.blob_bytes(repo, &cd, cb.clone()).await?;
+                let config = live.blob_bytes(repo, &cd, cb.clone());
                 let refs = tag.into_iter().chain([md.as_str()]);
-                try_join_all(refs.map(|r| live.manifest(repo, r, MANIFEST, mb.clone()))).await?;
+                let manifests = try_join_all(refs.map(|r| live.manifest(repo, r, MANIFEST, mb.clone())));
+                if inline && cb.len() <= crate::INLINE_CONFIG_LIMIT {
+                    tokio::try_join!(config, manifests)?;
+                } else {
+                    config.await?;
+                    manifests.await?;
+                }
             }
             anyhow::Ok(())
         };
@@ -2878,7 +2890,7 @@ impl B {
                 }
                 if final_stage {
                     self.layer_timing("build", Some(&label), started, &state.layers[n0..], "ok");
-                    if stream_platform.is_none() && Some(i) != last_layer { self.upload_early(&state.layers[n0..]); }
+                    if Some(i) != last_layer && (stream_platform.is_none() || self.direct_child()) { self.upload_early(&state.layers[n0..]); }
                 }
             }
             state.cfg = with_diff_ids(&s.cfg, &state.layers);
@@ -2920,7 +2932,8 @@ impl B {
             }
             if let Some(platform) = stream_platform {
                 self.warm_prefix(platform, &state.layers, std::slice::from_ref(&b));
-            } else if final_stage && !hit {
+            }
+            if final_stage && !hit && (stream_platform.is_none() || self.direct_child()) {
                 if self.early_run.is_none() {
                     let (me, bb) = (self.clone(), b.clone());
                     tokio::spawn(async move { me.ensure_blob(&me.dest.host, &me.dest.repo, &bb).await.ok() });
@@ -4185,7 +4198,7 @@ fn docker_load(daemon: Option<&str>, tag: &str, cfg: &Value, layers: &[Blob], fi
     let blob = |digest: &str| format!("blobs/sha256/{}", digest.trim_start_matches("sha256:"));
     let names: Vec<String> = layers.iter().zip(files).enumerate()
         .map(|(i, (l, f))| if f.is_some() { blob(&l.digest) } else { format!("absent/{i}.tar") }).collect();
-    let (config, config_digest, image) = image_bytes(cfg, layers, None);
+    let (config, config_digest, image) = image_bytes(cfg, layers, None, false);
     let image_digest = sha(&image);
     let manifest = serde_json::to_vec(&json!([{"Config": blob(&config_digest), "RepoTags": [tag], "Layers": names}]))?;
     let index = serde_json::to_vec(&json!({"schemaVersion": 2, "manifests": [{"mediaType": MANIFEST, "digest": image_digest, "size": image.len(),
@@ -4432,7 +4445,7 @@ mod tests {
         let layers = remote_layers(&source, &manifest, &ids)?;
         let cfg = json!({"rootfs": {"type": "layers", "diff_ids": ids}});
         for key in [None, Some("step")] {
-            let (body, digest, bytes) = image_bytes(&cfg, &layers, key);
+            let (body, digest, bytes) = image_bytes(&cfg, &layers, key, false);
             assert_eq!(digest, sha(&body));
             let m: Value = serde_json::from_slice(&bytes)?;
             assert_eq!(m["config"]["digest"], digest);
@@ -4443,6 +4456,25 @@ mod tests {
                 assert_eq!(remote_layers(&source, &m, &ids)?[0].dirs.as_ref().unwrap()["app"].uid, 1000);
             } else {
                 assert!(m.get("annotations").is_none() && m["layers"][0].get("annotations").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_small_image_configs_are_embedded_when_requested() -> Result<()> {
+        use base64::Engine;
+        let limit = crate::INLINE_CONFIG_LIMIT;
+        for (size, key, inline, embedded) in [(limit, None, true, true), (limit + 1, None, true, false), (64, Some("step"), true, false), (64, None, false, false)] {
+            let cfg = json!({"x": "x".repeat(size - 8)});
+            let (body, digest, bytes) = image_bytes(&cfg, &[], key, inline);
+            let m: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body.len(), size);
+            assert_eq!(m["config"]["digest"], digest);
+            assert_eq!(m["config"]["size"], size);
+            assert_eq!(m["config"]["data"].is_string(), embedded);
+            if embedded {
+                assert_eq!(base64::engine::general_purpose::STANDARD.decode(m["config"]["data"].as_str().unwrap())?, body);
             }
         }
         Ok(())

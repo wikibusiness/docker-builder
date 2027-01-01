@@ -155,7 +155,9 @@ pub fn rfc3339(epoch: u64) -> String {
 
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
-fn oci_manifest(cfg: &Value, layers: Vec<Value>, key: Option<&str>) -> (Bytes, String, Bytes) {
+const INLINE_CONFIG_LIMIT: usize = 16 << 10;
+
+fn oci_manifest(cfg: &Value, layers: Vec<Value>, key: Option<&str>, inline: bool) -> (Bytes, String, Bytes) {
     let cb = Bytes::from(cfg.to_string());
     let cd = sha(&cb);
     let mut m = json!({
@@ -163,7 +165,12 @@ fn oci_manifest(cfg: &Value, layers: Vec<Value>, key: Option<&str>) -> (Bytes, S
         "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cd, "size": cb.len()},
         "layers": layers,
     });
-    if let Some(key) = key { m["annotations"] = json!({"imgbuild.key": key}); }
+    if let Some(key) = key {
+        m["annotations"] = json!({"imgbuild.key": key});
+    } else if inline && cb.len() <= INLINE_CONFIG_LIMIT {
+        use base64::Engine;
+        m["config"]["data"] = base64::engine::general_purpose::STANDARD.encode(&cb).into();
+    }
     (cb, cd, Bytes::from(m.to_string()))
 }
 fn sha(b: &[u8]) -> String {
@@ -268,7 +275,7 @@ async fn finish_platform(ctx: &Ctx, platform: &str, prep: Prep, early: &[Built],
         for p in &c.expose { o["ExposedPorts"][format!("{p}/tcp")] = json!({}); }
         for (k, v) in &c.labels { o["Labels"][k] = json!(v); }
     }
-    let (cfg_bytes, cfg_digest, mb) = oci_manifest(&cfg, layers, None);
+    let (cfg_bytes, cfg_digest, mb) = oci_manifest(&cfg, layers, None, false);
     ctx.dest.put_blob(&ctx.dest_repo, &cfg_digest, cfg_bytes).await?;
     let md = sha(&mb);
     lap("config");
