@@ -1971,6 +1971,7 @@ struct B {
     live: Option<crate::live::Live>,
     early_run: Option<Arc<tokio::sync::Semaphore>>,
     warm_platforms: Option<Mutex<HashMap<String, (usize, usize)>>>,
+    armed: Mutex<BTreeMap<usize, GrowingLayer>>,
     standalone_warmup_slots: Vec<usize>,
     dest: Ref,
     target: usize,
@@ -2061,18 +2062,31 @@ impl B {
         (tag.len() <= 128).then_some(tag)
     }
 
+    fn arm_next(&self, completed: usize) {
+        let [platform] = self.o.platforms.as_slice() else { return };
+        if self.warm_platforms.is_none() || std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() != Ok("coordinated") { return; }
+        let Some(dir) = self.direct_dir() else { return };
+        let mut armed = self.armed.lock().unwrap();
+        armed.retain(|&slot, _| slot > completed);
+        for slot in completed + 1..=(completed + 2).min(32) {
+            if armed.contains_key(&slot) { continue; }
+            let Some(tag) = self.warm_tag(platform, slot) else { break };
+            let mut layer = GrowingLayer::new(&dir, &self.dest.repo, &tag);
+            if layer.arm(slot).is_some() { armed.insert(slot, layer); }
+        }
+    }
+
     fn growing_layer(&self) -> Option<Arc<GrowingLayer>> {
         let [platform] = self.o.platforms.as_slice() else { return None };
         let platforms = self.warm_platforms.as_ref()?;
         let dir = self.direct_dir()?;
         let slot = platforms.lock().unwrap().get(platform).map_or(1, |(slot, _)| slot + 1);
         if slot > 32 { return None; }
-        let tag = self.warm_tag(platform, slot)?;
-        let mut layer = GrowingLayer::new(&dir, &self.dest.repo, &tag);
         if std::env::var("IMGBUILD_DIRECT_LAYERS").as_deref() == Ok("coordinated") {
-            layer.arm(slot)?;
+            return self.armed.lock().unwrap().remove(&slot).map(Arc::new);
         }
-        Some(Arc::new(layer))
+        let tag = self.warm_tag(platform, slot)?;
+        Some(Arc::new(GrowingLayer::new(&dir, &self.dest.repo, &tag)))
     }
 
     fn pipeline(&self, final_stage: bool) -> (Target, Option<Arc<GrowingLayer>>) {
@@ -2578,7 +2592,7 @@ impl B {
             *slot += 1;
             (*slot, std::mem::replace(published, count))
         };
-        if self.direct_child() { return; }
+        if self.direct_child() { self.arm_next(slot); return; }
         let me = self.clone();
         let Some(tag) = self.warm_tag(platform, slot) else { return };
         let skip = if self.standalone_warmup_slots.contains(&slot) { previous } else { 0 };
@@ -3669,8 +3683,9 @@ async fn build_in(o: Opts) -> Result<String> {
         published: Default::default(), rootfs: Default::default(), uploads: Default::default(), live: crate::live::Live::from_env(&d0.host), dest: d0.clone(), target, dirs: Default::default(), blobs: Default::default(), docker: OnceCell::new(),
         early_run: (std::env::var("IMGBUILD_EARLY_RUN").as_deref() == Ok("1")).then(|| Arc::new(tokio::sync::Semaphore::new(2))),
         warm_platforms: (std::env::var("IMGBUILD_IMAGE_VOLUME").as_deref() == Ok("1") && std::env::var("IMGBUILD_EARLY_RUN").as_deref() == Ok("1")).then(Mutex::default),
-        binfmt: Default::default(), t0,
+        armed: Mutex::default(), binfmt: Default::default(), t0,
     });
+    b.arm_next(0);
     let platforms = b.o.platforms.clone();
     let wait = std::env::var("IMGBUILD_WAIT_FOR_IMAGES").is_ok_and(|v| v != "0");
     for p in &platforms {
@@ -3701,7 +3716,9 @@ async fn build_in(o: Opts) -> Result<String> {
             }
         }
     }
-    let states = try_join_all(platforms.iter().map(|p| b.state(target, p))).await?;
+    let states = try_join_all(platforms.iter().map(|p| b.state(target, p))).await;
+    b.armed.lock().unwrap().clear();
+    let states = states?;
     if !b.o.export.is_empty() {
         for (platform, state) in platforms.iter().zip(&states) {
             if arch_of(platform) != "amd64" {
